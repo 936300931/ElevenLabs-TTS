@@ -62,7 +62,7 @@ public/scripts/extensions/third-party/ElevenLabs-TTS/manifest.json
 
 ## 三、配置（填 3 个值）
 
-先在最上面的 **服务商** 下拉里选一家：
+先在最上面的 **服务商** 下拉里选一家，然后看第二行 **请求通道**（默认"直连"，连国际站要切成"经酒馆转发"，下一小节详解）：
 
 | 服务商 | Key 形如 | 地址 | 说明 |
 | --- | --- | --- | --- |
@@ -77,14 +77,46 @@ public/scripts/extensions/third-party/ElevenLabs-TTS/manifest.json
 
 **Breeze 节点**怎么选：
 
-| 节点 | 地址 | 跨域 | 说明 |
+| 节点 | 地址 | 跨域 | 怎么连 |
 | --- | --- | --- | --- |
-| 国内节点 | `https://api.breezeblue.cn` | 已开放 | **推荐**，浏览器直连，不用代理 |
-| 国际节点 | `https://api.breeze.blue` | 未开放 | 国际站账号用，必须走代理 |
+| 国内节点 | `https://api.breezeblue.cn` | 已开放 | **推荐**，浏览器直连，不用任何代理 |
+| 国际节点 | `https://api.breeze.blue` | 未开放 | 国际站账号用 → 选它，「请求通道」会自动切成"经酒馆转发" |
 | 国际备用 | `https://api.breezeblue.ai` | 未开放 | 同上 |
-| 自定义 / 代理地址 | 自己填 | 看情况 | 例如 `http://127.0.0.1:8787/breeze-global` |
+| 自定义 / 自建代理 | 自己填 | 看情况 | 例如 `http://127.0.0.1:8787/breeze-global` |
 
-国际站的 Studio 页面（`breezeblue.ai/zh/app/text-to-speech`）只是网页版编辑器，它背后调的也是同一个 `/v1/text-to-speech/{voice_id}`，没有单独的“网页专用接口”。所以要用国际站，把节点换成国际节点再配代理即可。
+国际站的 Studio 页面（`breezeblue.ai/zh/app/text-to-speech`）只是网页版编辑器，它背后调的也是同一个 `/v1/text-to-speech/{voice_id}`，没有单独的“网页专用接口”。
+
+### 「请求通道」是什么（重要）
+
+设置面板第二行有个 **请求通道**：
+
+| 通道 | 含义 | 什么时候用 |
+| --- | --- | --- |
+| 直连 | 浏览器直接请求服务商域名 | 服务商开放了跨域（ElevenLabs、`api.breezeblue.cn`） |
+| 经酒馆转发 `/proxy` | 请求发到**酒馆自己的**同源转发口，由酒馆的 Node 服务端去访问上游 | 国际站（`api.breeze.blue` / `api.breezeblue.ai`）这类没开跨域的地址 |
+
+**为什么别人不用代理也能连国际站**：因为他们也不是浏览器直连，而是借了酒馆自带的 `/proxy/` 转发口（SillyTavern 内置的 CORS 代理中间件，源码在 `src/middleware/corsProxy.js`，路由是 `app.use('/proxy/:url(*)')`）。浏览器发到同源的 `/proxy/` 不算跨域，跨域限制落在酒馆服务端——而服务端是 Node，不受这个限制。
+
+扩展的做法：把**完整目标地址整段编码**后挂到 `/proxy/` 后面，例如
+
+```
+/proxy/https%3A%2F%2Fapi.breeze.blue%2Fv1%2Ftext-to-speech%2Fvoc_xxx%3Foutput_format%3Dmp3_24000_128
+```
+
+并带上酒馆要求的 CSRF 头（`X-CSRF-Token`，取自酒馆自己的 `getRequestHeaders()`）。这个头酒馆转发时会剔除，不会被带到上游 API。
+
+**前提：酒馆要允许这个转发口。** 近几个版本 SillyTavern 的 `config.yaml` 默认是 `enableCorsProxy: false`（安全考虑），所以直接选"经酒馆转发"会提示 *CORS proxy is disabled*。打开方法二选一：
+
+1. 改 `config.yaml`：把 `enableCorsProxy: false` 改成 `true`，重启酒馆；
+2. 或者启动时加命令行参数 `--corsProxy`。
+
+常见位置的 `config.yaml`：
+
+- 直接部署：SillyTavern 目录下的 `config.yaml`
+- Docker：宿主机映射出来的 `data/config.yaml`（没映射就 `docker exec` 进去改）
+- Termux / 手机：`~/SillyTavern/config.yaml`
+
+> 如果酒馆是别人的托管站点，你改不了 `config.yaml`：那就用国内节点 `api.breezeblue.cn` 直连，或者自己跑附带的 `proxy-server.js`。
 
 ### 选 ElevenLabs 时
 
@@ -120,6 +152,7 @@ Breeze 的 `voice_settings` 是另一套字段（`guidance_scale` / `use_speaker
 
 ### 更新日志
 
+- **v1.7.0**：新增 **请求通道**（直连 / 经酒馆转发 `/proxy`）。国际站的 `api.breeze.blue`、`api.breezeblue.ai` 现在可以直接用——请求整段编码后交给酒馆自带的 `/proxy/` 转发口（源码 `src/middleware/corsProxy.js`），并由酒馆的 Node 服务端访问上游，浏览器这边不算跨域，**不用再装任何代理程序**；转发时自动带 `X-CSRF-Token`（取自酒馆 `getRequestHeaders()`，转发时会被酒馆剔除），并把酒馆改写的 `400 Unauthorized` 还原成 401 提示；选到国际节点会自动切通道，诊断按钮会顺手探测通道是否可用。前提是酒馆 `enableCorsProxy: true`（新版本默认关闭，README 里有开法）。
 - **v1.6.0**：Breeze 地址改成「节点」下拉（国内 `api.breezeblue.cn` / 国际 `api.breeze.blue` / 备用 `api.breezeblue.ai` / 自定义代理），选到没开放跨域的节点会当场提示；连不上时把 `Failed to fetch` 翻译成具体处理办法；`proxy-server.js` 新增 `/breeze-global/*` 路由转发国际站。
 - **v1.5.0**：新增 **Breeze Blue（breezeblue.cn）** 服务商。接口路径与 ElevenLabs 一致（`POST /v1/text-to-speech/{voice_id}`，`xi-api-key` 鉴权），但请求体换成 Breeze 的 `voice_settings`（只发 `use_speaker_boost`）、不发 `language_code` 以避免服务端二次切段；单段字符上限自动收到 900；音色列表按中文过滤；额度查询读 `GET /v1/api-keys/current` 的 `credit_remaining`。两家 Key 与音色分开保存，切换服务商不会互相覆盖。
 - **v1.4.0**：修掉「按停止还在读 / 翻到下一条还在读上一条」的根因——停止时先硬停音频再取消任务（旧逻辑顺序颠倒，音频被提前从列表摘掉就掐不到了）；音频与停止钩子改为全页共享，重复安装两份扩展时任意一个停止按钮都能掐掉全部声音；换条（roll/Swipe）、开始生成、删除消息也会自动停；新增「诊断」按钮。
@@ -131,14 +164,20 @@ Breeze 的 `voice_settings` 是另一套字段（`guidance_scale` / `use_speaker
 
 ## 五、跨域 / 网络异常
 
-浏览器直连 `api.elevenlabs.io` 大多数情况可用（上游返回 `access-control-allow-origin: *`）。若报 CORS、`Failed to fetch`：
+按顺序试这三条：
+
+1. **切通道**：设置面板「请求通道」→ "经酒馆转发 /proxy"。前提是酒馆开了 `enableCorsProxy`（见前面「请求通道」一节）。这条路不用装任何程序，多数情况到此就通了。
+2. **换节点**：Breeze 用国内节点 `api.breezeblue.cn` 直连（它开放了跨域）。
+3. **自建代理**：自己跑附带的 `proxy-server.js`：
 
 ```bash
 cd .../ElevenLabs-TTS
 node proxy-server.js
 ```
 
-设置里 **API 地址** 改成 `http://127.0.0.1:8787`（代理在电脑上、手机局域网访问则填电脑 IP）。
+设置里 **API 地址** 改成 `http://127.0.0.1:8787`（代理在电脑上、手机局域网访问则填电脑 IP）；Breeze 国际站则把节点选成"自定义 / 自建代理地址"，填 `http://127.0.0.1:8787/breeze-global`。
+
+想快速判断通道通不通：点 **诊断** 按钮，走转发时会自动探测 `/proxy/` 并告诉你结果（"通道通着但上游回 401" 通常是 Key 不对，不是网络问题）。
 
 ## 六、常见报错
 
@@ -152,6 +191,8 @@ node proxy-server.js
 | 点「停止」还有声音 | 点面板里的「诊断」：若显示「页面 audio 在播」但本扩展音频为 0，就是酒馆自带 TTS 在念，关掉它 |
 | 提示「检测到重复安装」 | 你在两个目录各装了一份，删掉 `data/<你的用户名>/extensions/ElevenLabs-TTS` 或 `public/scripts/extensions/third-party/ElevenLabs-TTS` 其中一个，然后硬刷新 |
 | 更新后行为没变 | 浏览器还在跑旧 JS：`Ctrl+Shift+R` 硬刷新，或重启酒馆 |
+| `CORS proxy is disabled` | 酒馆的转发口没开：`config.yaml` 里 `enableCorsProxy: true`，或启动加 `--corsProxy` |
+| 转发报 400 Unauthorized | 其实是上游的 401（酒馆为避免触发登录框，把 401 改写成 400）：Key 不对或音色没权限 |
 
 ## 七、说明
 
@@ -187,11 +228,15 @@ SillyTavern 自带 TTS 也支持 ElevenLabs，但正文清洗规则不可控（�
 区别只有两点：
 
 1. 域名不同：国际站走 `api.breeze.blue`（或 `api.breezeblue.ai`），国内站走 `api.breezeblue.cn`；
-2. 跨域不同：只有国内节点回 `Access-Control-Allow-Origin`，国际站两个域名预检直接 405，浏览器发不出请求，所以国际站必须经 `proxy-server.js`：
+2. 跨域不同：只有国内节点回 `Access-Control-Allow-Origin`，国际站两个域名预检直接 405，浏览器发不发得出去取决于跨域。所以国际站要走**酒馆转发**：
 
 ```
-node proxy-server.js
-# 扩展里：服务商 Breeze Blue → 节点「自定义 / 代理地址」→ 填 http://127.0.0.1:8787/breeze-global
+扩展里：服务商 Breeze Blue → 节点「国际节点 api.breeze.blue」→ 请求通道会自动变成"经酒馆转发 /proxy"
+（前提：酒馆 config.yaml 里 enableCorsProxy: true，或启动加 --corsProxy）
 ```
+
+不想开酒馆转发，也可以自己跑 `proxy-server.js`，把节点选成"自定义 / 自建代理地址"填 `http://127.0.0.1:8787/breeze-global`。
+
+这就是"别人的脚本能连国际站"的全部秘密：**它们也是借酒馆的 `/proxy/` 转发，没有人真的在浏览器里跨域直连。** 那种方案的前提同样是酒馆开着 `enableCorsProxy`。
 
 两个站的 credits 是否互通取决于你的账号归属，换站后建议先点一次「查询额度」确认。

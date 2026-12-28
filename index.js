@@ -6,6 +6,9 @@
 
 import { extension_settings, getContext } from '../../../extensions.js';
 import { saveSettingsDebounced, eventSource, event_types } from '../../../../script.js';
+// 同一模块再导一次命名空间：只为安全地拿 getRequestHeaders（酒馆转发要用 CSRF 头），
+// 老版本酒馆没有这个导出时也不会让整个扩展崩掉。
+import * as StCore from '../../../../script.js';
 
 const MODULE_NAME = 'elevenlabs-tts';
 const EXT_NAME = 'ElevenLabs 朗读';
@@ -38,6 +41,10 @@ const defaultSettings = {
     breezeVoiceName: '',
     elVoiceId: '',
     elVoiceName: '',
+
+    // ---- 请求通道 ----
+    // direct = 浏览器直连服务商；tavern = 交给酒馆服务端的 /proxy/ 转发（不需要跑任何本地程序）
+    proxyMode: 'direct',
 };
 
 /* ---------------- 设置读写 ---------------- */
@@ -211,13 +218,64 @@ const EL_BASE = 'https://api.elevenlabs.io';
 const BREEZE_BASE = 'https://api.breezeblue.cn';   // 国内节点，已开放跨域，浏览器可直连
 
 // Breeze Blue 的几个可用节点（同一套接口，只是域名不同）
-// 只有 api.breezeblue.cn 开了跨域；另外两个要用 proxy-server.js 转发
+// 只有 api.breezeblue.cn 开了跨域 → 可直连；另外两个没开跨域 → 走酒馆自带的 /proxy/ 转发
 const BREEZE_NODES = [
-    { value: BREEZE_BASE, label: '国内节点 api.breezeblue.cn（可直接连，推荐）', direct: true },
-    { value: 'https://api.breeze.blue', label: '国际节点 api.breeze.blue（没开跨域，需代理）', direct: false },
-    { value: 'https://api.breezeblue.ai', label: '国际备用 api.breezeblue.ai（没开跨域，需代理）', direct: false },
-    { value: 'custom', label: '自定义 / 代理地址', direct: true },
+    { value: BREEZE_BASE, label: '国内节点 api.breezeblue.cn（可直接连，推荐）', via: 'direct' },
+    { value: 'https://api.breeze.blue', label: '国际节点 api.breeze.blue（走酒馆转发）', via: 'tavern' },
+    { value: 'https://api.breezeblue.ai', label: '国际备用 api.breezeblue.ai（走酒馆转发）', via: 'tavern' },
+    { value: 'custom', label: '自定义 / 自建代理地址', via: '' },
 ];
+
+/* ---- 请求通道：直连 / 酒馆转发 ----
+ * 酒馆（SillyTavern）自带一个同源转发口：把完整目标地址编码后挂在 /proxy/ 后面，
+ * 由酒馆的 Node 服务端去请求上游，浏览器这边是同源请求，不存在跨域问题。
+ * 这就是别的脚本“不用代理也能连国际站”的原因——它们不是浏览器直连，而是借酒馆转发。
+ * 前提：酒馆 config.yaml 里 enableCorsProxy: true（默认就是开的）。
+ */
+function useTavernProxy(s) {
+    return String(s.proxyMode || 'direct') === 'tavern';
+}
+
+/** 酒馆转发时的完整地址：/proxy/<编码后的目标URL>（must 编码，否则 URL 里的 ? 会被当成酒馆自己的查询串） */
+function tavernUrl(fullUrl) {
+    return '/proxy/' + encodeURIComponent(fullUrl);
+}
+
+/** 酒馆的 CSRF 头（POST 到同源路由必须带；不会被转发给上游，酒馆会剔除） */
+function tavernHeaders() {
+    try {
+        if (typeof StCore.getRequestHeaders === 'function') {
+            const h = StCore.getRequestHeaders();
+            if (h && typeof h === 'object') return Object.assign({}, h);
+        }
+    } catch (e) { /* ignore */ }
+    return {};
+}
+
+// 极少数环境拿不到 getRequestHeaders，就退回去问 /csrf-token 要一个
+let cachedCsrf = '';
+async function ensureTavernHeaders(headers) {
+    const has = Object.keys(headers).some((k) => k.toLowerCase() === 'x-csrf-token');
+    if (has) return headers;
+    if (!cachedCsrf) {
+        try {
+            const r = await fetch('/csrf-token', { credentials: 'same-origin' });
+            const d = await r.json();
+            cachedCsrf = (d && d.token) || '';
+        } catch (e) { /* 拿不到就算了，酒馆可能关了 CSRF */ }
+    }
+    if (cachedCsrf) headers['X-CSRF-Token'] = cachedCsrf;
+    return headers;
+}
+
+/** 把「目标地址 + 业务头」变成实际请求（地址、头），按通道决定是否包 /proxy/ */
+async function prepareRequest(fullUrl, s, extraHeaders) {
+    const headers = Object.assign({}, extraHeaders || {}, buildHeaders(s));
+    if (!useTavernProxy(s)) return { url: fullUrl, headers };
+    const merged = Object.assign(tavernHeaders(), headers);
+    await ensureTavernHeaders(merged);
+    return { url: tavernUrl(fullUrl), headers: merged };
+}
 
 function normalizeBase(baseUrl, fallback) {
     const fb = fallback || EL_BASE;
@@ -251,10 +309,11 @@ function buildHeaders(s) {
     };
 }
 
-async function readError(res) {
+async function readError(res, s) {
     let detail = '';
+    let raw = '';
     try {
-        const raw = await res.text();
+        raw = await res.text();
         try {
             const data = JSON.parse(raw);
             const d = data && data.detail ? data.detail : data;
@@ -266,6 +325,18 @@ async function readError(res) {
     } catch (e) {
         detail = '';
     }
+
+    // 酒馆转发特有的几种回答，翻译成能照做的提示
+    if (/CORS proxy is disabled/i.test(raw || '')) {
+        return '酒馆的 CORS 代理是关闭状态：把 SillyTavern 的 config.yaml 里 enableCorsProxy 改成 true（或启动加 --corsProxy），重启酒馆；或者把「请求通道」切回"直连"';
+    }
+    if (/Unsupported endpoint/i.test(raw || '') || /<title[^>]*>\s*(SillyTavern|TauriTavern)/i.test(raw || '')) {
+        return '这个酒馆没有 /proxy/ 转发口（旧版本或 TauriTavern 之类）。要么把「请求通道」切回"直连"，要么自己跑 proxy-server.js 再把节点选成"自定义 / 自建代理地址"';
+    }
+    if (res.status === 400 && /^unauthori[sz]ed$/i.test(res.statusText || '') && useTavernProxy(s || {})) {
+        return 'HTTP 401：API Key 不对、或这个音色没有权限（经酒馆转发时，401 会被显示成 400 Unauthorized）';
+    }
+
     if (detail && detail.length > 200) detail = detail.slice(0, 200) + '…';
     return 'HTTP ' + res.status + (detail ? '：' + detail : '');
 }
@@ -278,11 +349,14 @@ function explainNetworkError(s, err) {
     const base = activeBase(s);
     const viaProxy = /127\.0\.0\.1|localhost|192\.168\.|^http:\/\/10\.|:\/8787|\/8787/i.test(base);
 
+    if (useTavernProxy(s)) {
+        return '连不上 ' + base + '（已经走酒馆转发）。先刷新一下酒馆页面；如果还不行，检查酒馆是否在运行、以及 config.yaml 里 enableCorsProxy 是否为 true';
+    }
     if (isBreeze(s) && !viaProxy) {
-        return '连不上 ' + base + '。这个节点没开放跨域，浏览器直连会被拦。两个办法：① 把「Breeze 节点」换成"国内节点 api.breezeblue.cn"；② 想用国际站，先在本机跑 proxy-server.js，Node/地址选"自定义 / 代理地址"并填 http://127.0.0.1:8787/breeze-global';
+        return '连不上 ' + base + '：这个节点没有开放跨域，浏览器直连会被拦。最省事的办法是把「请求通道」切成"经酒馆转发（/proxy）"——不需要跑任何程序，酒馆自己会转发；也可以换回国内节点 api.breezeblue.cn';
     }
     if (!isBreeze(s) && !viaProxy) {
-        return '连不上 ' + base + '。可能是跨域或网络问题：改填代理地址 http://127.0.0.1:8787 并运行 proxy-server.js';
+        return '连不上 ' + base + '。可以先试把「请求通道」切成"经酒馆转发（/proxy）"；还不行再自己跑 proxy-server.js，把「API 地址」改成 http://127.0.0.1:8787';
     }
     return raw + '（检查代理地址、端口，以及 proxy-server.js 是否还在运行）';
 }
@@ -349,6 +423,10 @@ async function fetchChunk(text, s) {
     // 差别只在 output_format 取值与 voice_settings 结构
     const url = activeBase(s) + '/v1/text-to-speech/' + voice +
         (isBz ? '?output_format=mp3_24000_128' : '?output_format=mp3_44100_128');
+    const req = await prepareRequest(url, s, {
+        'Content-Type': 'application/json',
+        'Accept': 'audio/mpeg',
+    });
 
     const body = {
         text: text,
@@ -360,17 +438,17 @@ async function fetchChunk(text, s) {
         body.language_code = String(s.languageCode).trim();
     }
 
-    const res = await fetch(url, {
+    const res = await fetch(req.url, {
         method: 'POST',
         headers: Object.assign({
             'Content-Type': 'application/json',
             'Accept': 'audio/mpeg',
-        }, buildHeaders(s)),
+        }, req.headers),
         body: JSON.stringify(body),
     });
 
     if (!res.ok) {
-        throw new Error(await readError(res));
+        throw new Error(await readError(res, s));
     }
     return await res.blob();
 }
@@ -685,6 +763,14 @@ const settingsHtml = `
         </select>
       </div>
 
+      <div class="el-row">
+        <label for="el_channel">请求通道</label>
+        <select id="el_channel" class="text_pole">
+          <option value="direct">直连（浏览器直接请求服务商）</option>
+          <option value="tavern">经酒馆转发 /proxy（国际站、跨域被拦时用）</option>
+        </select>
+      </div>
+
       <div class="el-row" id="el_api_key_row">
         <label for="el_api_key">API Key</label>
         <input id="el_api_key" class="text_pole" type="password" autocomplete="off" placeholder="sk_xxxxxxxxxxxxxxxx">
@@ -811,7 +897,8 @@ const settingsHtml = `
         每条消息按钮栏的小喇叭：第一下开始读（旁白、动作、台词全读），读的时候图标变成暂停，再点一下暂停，暂停时图标变回播放，点一下接着读。<br>
         右下角浮动条有「暂停 / 停止」两个按钮，读长段落时用它最省事。<br>
         想一口气听下去，勾上「连读」，读完当前这条会自动接着读下一条 AI 回复。<br>
-        若浏览器拦截跨域，可在电脑/Termux 上运行附带的 proxy-server.js，并把“API 地址”改成 http://127.0.0.1:8787。
+        <b>连不上国际站怎么办</b>：把「请求通道」切成"经酒馆转发 /proxy"就行——酒馆自己有一个同源转发口（<code>/proxy/</code>），由酒馆服务端去访问上游，浏览器这边不算跨域，不用跑任何代理程序（前提：config.yaml 里 <code>enableCorsProxy: true</code>，默认是开的）。<br>
+        如果你更想自己可控，也可以在电脑/Termux 上跑附带的 proxy-server.js，把节点选成"自定义 / 自建代理地址"填 http://127.0.0.1:8787/breeze-global。
       </small>
     </div>
   </div>
@@ -820,6 +907,7 @@ const settingsHtml = `
 function loadSettingsUI() {
     const s = getSettings();
     $('#el_provider').val(isBreeze(s) ? 'breeze' : 'elevenlabs');
+    $('#el_channel').val(useTavernProxy(s) ? 'tavern' : 'direct');
     $('#el_api_key').val(s.apiKey);
     $('#el_base_url').val(s.baseUrl || EL_BASE);
     $('#el_breeze_key').val(s.breezeKey || '');
@@ -889,7 +977,7 @@ function updateProviderUI() {
         }
         syncBreezeNodeUI();
         $('#el_provider_hint')
-            .text('Breeze Blue：路径与 ElevenLabs 相同（/v1/text-to-speech/{voice_id}），国内节点已开放跨域，可浏览器直连；单请求上限 1000 字符（这里按 900 切段）。计费：汉字 1 个 = 0.2 credit，充值 $3 得 1 万 credits。');
+            .text('Breeze Blue：路径与 ElevenLabs 相同（/v1/text-to-speech/{voice_id}）。国内节点 api.breezeblue.cn 开放了跨域、可直连；国际站 api.breeze.blue / api.breezeblue.ai 没开跨域，必须把「请求通道」选成"经酒馆转发"。单请求上限 1000 字符（这里按 900 切段）。计费：汉字 1 个 = 0.2 credit，充值 $3 得 1 万 credits。');
     } else {
         if (!String(s.baseUrl || '').trim()) {
             s.baseUrl = EL_BASE;
@@ -897,6 +985,33 @@ function updateProviderUI() {
         }
         $('#el_provider_hint')
             .text('v4 / v3 只吃 stability 和 similarity 两个参数，风格 style、Speaker Boost 会被忽略（不会报错）。');
+    }
+}
+
+/** 自检：酒馆的 /proxy/ 转发口到底能不能用（挑一个不需要 Key 也会回话的地址探一下） */
+async function probeTavernProxy() {
+    const s = getSettings();
+    const target = activeBase(s) + '/v1/models';
+    try {
+        const res = await fetch(tavernUrl(target), { headers: Object.assign(tavernHeaders(), buildHeaders(s)) });
+        const text = await res.text().catch(() => '');
+        if (/CORS proxy is disabled/i.test(text)) {
+            notify('酒馆的转发口是关的：把 config.yaml 里 enableCorsProxy 改成 true 再重启酒馆，或启动时加 --corsProxy', 'error', 14000);
+            return false;
+        }
+        if (/Unsupported endpoint/i.test(text) || /<title[^>]*>\s*(SillyTavern|TauriTavern)/i.test(text)) {
+            notify('这个酒馆没有 /proxy/ 转发口（旧版本或 TauriTavern 之类），只能直连或用自建代理', 'error', 12000);
+            return false;
+        }
+        if (res.ok) {
+            notify('酒馆转发可用：/proxy 已通', 'success', 6000);
+        } else {
+            notify('酒馆转发通着（上游回了 HTTP ' + res.status + '，多半是 Key 没填对，通道本身没问题）', 'info', 9000);
+        }
+        return true;
+    } catch (err) {
+        notify('酒馆转发测试失败：' + (err && err.message ? err.message : err) + '（刷新页面再试）', 'error', 9000);
+        return false;
     }
 }
 
@@ -911,8 +1026,9 @@ async function refreshVoices() {
     try {
         // Breeze 的 /v1/voices 支持 language_code=zh 过滤，中文项目直接只取其音色更省事
         const url = activeBase(s) + (isBreeze(s) ? '/v1/voices?page_size=100&language_code=zh' : '/v1/voices');
-        const res = await fetch(url, { headers: buildHeaders(s) });
-        if (!res.ok) throw new Error(await readError(res));
+        const req = await prepareRequest(url, s, { 'Accept': 'application/json' });
+        const res = await fetch(req.url, { headers: req.headers });
+        if (!res.ok) throw new Error(await readError(res, s));
         const data = await res.json();
         let voices = (data && data.voices) || [];
 
@@ -954,8 +1070,9 @@ async function checkQuota() {
     // Breeze：额度是 credits，1 credit = 10 计费单位；汉字算 2 单位，也就是 1 个汉字 0.2 credit
     if (isBreeze(s)) {
         try {
-            const res = await fetch(activeBase(s) + '/v1/api-keys/current', { headers: buildHeaders(s) });
-            if (!res.ok) throw new Error(await readError(res));
+            const q = await prepareRequest(activeBase(s) + '/v1/api-keys/current', s, { 'Accept': 'application/json' });
+            const res = await fetch(q.url, { headers: q.headers });
+            if (!res.ok) throw new Error(await readError(res, s));
             const d = await res.json();
             const key = (d && d.api_key) || {};
             const left = key.credit_remaining;
@@ -972,8 +1089,9 @@ async function checkQuota() {
     }
 
     try {
-        const res = await fetch(normalizeBase(s.baseUrl) + '/v1/user/subscription', { headers: buildHeaders(s) });
-        if (!res.ok) throw new Error(await readError(res));
+        const q = await prepareRequest(normalizeBase(s.baseUrl) + '/v1/user/subscription', s, { 'Accept': 'application/json' });
+        const res = await fetch(q.url, { headers: q.headers });
+        if (!res.ok) throw new Error(await readError(res, s));
         const d = await res.json();
         let reset = '—';
         if (d && d.next_character_count_reset_unix) {
@@ -1012,12 +1130,24 @@ function bindSettingsEvents() {
         updateProviderUI();
         notify(isBreeze(s) ? '已切到 Breeze Blue：填 brz_ 开头的 Key，再点「获取音色列表」选中文音色' : '已切到 ElevenLabs', 'info', 5000);
     });
+    $('#el_channel').on('change', function () {
+        const v = String($(this).val() || 'direct');
+        s.proxyMode = v === 'tavern' ? 'tavern' : 'direct';
+        saveSettingsDebounced();
+        if (v === 'tavern') {
+            notify('已切到「经酒馆转发」：请求由酒馆服务端发出，不受跨域限制。正在自检通道…', 'info', 6000);
+            probeTavernProxy();
+        } else {
+            notify('已切回直连：浏览器直接请求服务商，只有开放了跨域的地址（如 api.breezeblue.cn）才通', 'info', 7000);
+        }
+    });
     $('#el_breeze_key').on('input', function () {
         s.breezeKey = String($(this).val() || '').trim();
         saveSettingsDebounced();
     });
     $('#el_breeze_node').on('change', function () {
         const v = String($(this).val() || '');
+        const node = BREEZE_NODES.find((n) => n.value === v);
         if (v === 'custom') {
             $('#el_breeze_url_row').show();
             return;
@@ -1025,10 +1155,19 @@ function bindSettingsEvents() {
         s.breezeBaseUrl = v;
         $('#el_breeze_base_url').val(v);
         $('#el_breeze_url_row').hide();
-        saveSettingsDebounced();
-        if (v !== BREEZE_BASE) {
-            notify('这个节点没开放跨域，浏览器直连一定失败。要么换回国内节点，要么先跑 proxy-server.js，再选「自定义 / 代理地址」填 http://127.0.0.1:8787/breeze-global', 'warning', 10000);
+
+        // 节点自带通道建议：国际节点没开跨域 → 自动切到酒馆转发；国内节点 → 自动回直连
+        if (node && node.via === 'tavern' && !useTavernProxy(s)) {
+            s.proxyMode = 'tavern';
+            $('#el_channel').val('tavern');
+            notify('这个节点没开放跨域，已自动把「请求通道」切到"经酒馆转发"，不用跑任何程序。', 'info', 8000);
+            probeTavernProxy();
+        } else if (node && node.via === 'direct' && useTavernProxy(s)) {
+            s.proxyMode = 'direct';
+            $('#el_channel').val('direct');
+            notify('国内节点开了跨域，已自动切回"直连"（更少一层转发，出问题也好排查）。', 'info', 6000);
         }
+        saveSettingsDebounced();
     });
     $('#el_breeze_base_url').on('input', function () {
         s.breezeBaseUrl = String($(this).val() || '').trim() || BREEZE_BASE;
@@ -1134,6 +1273,13 @@ function runDiagnostics() {
         playingMesId,
         paused,
     });
+    // 顺手测一下当前通道通不通（不耗额度，只看能不能拿到上游回话）
+    const s = getSettings();
+    if (useTavernProxy(s)) {
+        probeTavernProxy();
+    } else {
+        notify('当前是直连通道：' + activeBase(s) + '（跨域被拦就切「经酒馆转发」）', 'info', 6000);
+    }
 }
 
 /* ---------------- 事件绑定 ---------------- */
