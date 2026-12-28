@@ -14,7 +14,6 @@ const MODULE_NAME = 'elevenlabs-tts';
 const EXT_NAME = 'ElevenLabs 朗读';
 
 const defaultSettings = {
-    provider: 'elevenlabs', // elevenlabs | breeze
     apiKey: '',
     baseUrl: 'https://api.elevenlabs.io',
     voiceId: '',
@@ -33,15 +32,6 @@ const defaultSettings = {
     stripActions: false,// 全文模式下是否跳过 *动作描写* 的内容
     chainRead: false,   // 读完这条接着读下一条 AI 回复
 
-    // ---- Breeze Blue（breezeblue.cn）----
-    breezeKey: '',
-    breezeBaseUrl: 'https://api.breezeblue.cn',
-    breezeModel: 'breeze-tts-2-multilingual',
-    breezeVoiceId: '',
-    breezeVoiceName: '',
-    elVoiceId: '',
-    elVoiceName: '',
-
     // ---- 请求通道 ----
     // direct = 浏览器直连服务商；tavern = 交给酒馆服务端的 /proxy/ 转发（不需要跑任何本地程序）
     proxyMode: 'direct',
@@ -54,6 +44,17 @@ function getSettings() {
         extension_settings[MODULE_NAME] = {};
     }
     const s = extension_settings[MODULE_NAME];
+
+    // 从旧版本（曾支持 Breeze Blue）升级上来：清掉 Breeze 的 Key / 音色，避免拿 voc_ 开头的
+    // Breeze 音色去请求 ElevenLabs 而报 422；顺手删掉残留字段，保持设置干净。
+    if (s.provider === 'breeze' || s.breezeKey || s.breezeBaseUrl || s.breezeVoiceId) {
+        s.voiceId = '';
+        s.voiceName = '';
+    }
+    for (const k of ['provider', 'breezeKey', 'breezeBaseUrl', 'breezeModel', 'breezeVoiceId', 'breezeVoiceName', 'elVoiceId', 'elVoiceName']) {
+        if (k in s) delete s[k];
+    }
+
     for (const key of Object.keys(defaultSettings)) {
         if (s[key] === undefined) {
             s[key] = defaultSettings[key];
@@ -215,22 +216,12 @@ function splitText(text, maxChars) {
 /* ---------------- 接口调用 ---------------- */
 
 const EL_BASE = 'https://api.elevenlabs.io';
-const BREEZE_BASE = 'https://api.breezeblue.cn';   // 国内节点，已开放跨域，浏览器可直连
-
-// Breeze Blue 的几个可用节点（同一套接口，只是域名不同）
-// 只有 api.breezeblue.cn 开了跨域 → 可直连；另外两个没开跨域 → 走酒馆自带的 /proxy/ 转发
-const BREEZE_NODES = [
-    { value: BREEZE_BASE, label: '国内节点 api.breezeblue.cn（可直接连，推荐）', via: 'direct' },
-    { value: 'https://api.breeze.blue', label: '国际节点 api.breeze.blue（走酒馆转发）', via: 'tavern' },
-    { value: 'https://api.breezeblue.ai', label: '国际备用 api.breezeblue.ai（走酒馆转发）', via: 'tavern' },
-    { value: 'custom', label: '自定义 / 自建代理地址', via: '' },
-];
 
 /* ---- 请求通道：直连 / 酒馆转发 ----
  * 酒馆（SillyTavern）自带一个同源转发口：把完整目标地址编码后挂在 /proxy/ 后面，
  * 由酒馆的 Node 服务端去请求上游，浏览器这边是同源请求，不存在跨域问题。
- * 这就是别的脚本“不用代理也能连国际站”的原因——它们不是浏览器直连，而是借酒馆转发。
- * 前提：酒馆 config.yaml 里 enableCorsProxy: true（默认就是开的）。
+ * 一般用不上（ElevenLabs 自己开了跨域），个别环境浏览器被拦时可以用它绕过去。
+ * 前提：酒馆 config.yaml 里 enableCorsProxy: true。
  */
 function useTavernProxy(s) {
     return String(s.proxyMode || 'direct') === 'tavern';
@@ -275,9 +266,9 @@ async function prepareRequest(fullUrl, s, extraHeaders) {
     const merged = Object.assign(tavernHeaders(), headers);
 
     // 酒馆开了 HTTP Basic 登录（云酒馆常见）时，getRequestHeaders() 会带上
-    // Authorization: Basic xxx。这个头转发到上游会被服务商当成鉴权凭证
-    // （Breeze 优先读 Authorization），结果就是明明 Key 填对了也回 401。
-    // 我们统一用 xi-api-key，所以把 Basic 那条删掉；用户自己填的 Bearer 不动。
+    // Authorization: Basic xxx。这个头转发到上游会被服务商当成鉴权凭证，
+    // 结果就是明明 Key 填对了也回 401。我们统一用 xi-api-key，所以把 Basic 那条删掉；
+    // 用户自己填的 Bearer 不动。
     for (const k of Object.keys(merged)) {
         if (k.toLowerCase() === 'authorization' && /^basic\s/i.test(String(merged[k]))) {
             delete merged[k];
@@ -288,22 +279,21 @@ async function prepareRequest(fullUrl, s, extraHeaders) {
     return { url: tavernUrl(fullUrl), headers: merged };
 }
 
-/** Key 指纹：只显示前缀和长度，够判断“填没填、填的是哪家的”，又不会泄露 Key */
+/** Key 指纹：只显示前缀和长度，够判断“填没填、复制对不对”，又不会泄露 Key */
 function keyFingerprint(s) {
-    const raw = isBreeze(s) ? String(s.breezeKey || '') : String(s.apiKey || '');
+    const raw = String(s.apiKey || '');
     const key = raw.trim();
-    const field = isBreeze(s) ? 'Breeze Key' : 'API Key';
-    if (!key) return field + ' 是空的（没填，或被填到了另一个框里）';
+    if (!key) return 'API Key 是空的（没填，或没保存住）';
 
     const issues = [];
     if (raw !== key) issues.push('首尾有空格');
     if (/[\u4e00-\u9fa5]/.test(key)) issues.push('含中文');
     if (/["'“”‘’]/.test(key)) issues.push('含引号');
-    if (isBreeze(s) && !/^brz_/.test(key)) issues.push('不是 brz_ 开头');
-    if (!isBreeze(s) && /^brz_/.test(key)) issues.push('这是 Breeze 的 Key，填错框了');
+    if (/^brz_/.test(key)) issues.push('这是 Breeze 的 Key，本版本已移除 Breeze');
+    else if (!/^sk_/.test(key)) issues.push('不是 sk_ 开头');
 
     const head = key.slice(0, 8);
-    return field + ' = ' + head + '…（共 ' + key.length + ' 位' + (issues.length ? '，' + issues.join('、') : '') + '）';
+    return 'API Key = ' + head + '…（共 ' + key.length + ' 位' + (issues.length ? '，' + issues.join('、') : '') + '）';
 }
 
 function normalizeBase(baseUrl, fallback) {
@@ -312,24 +302,19 @@ function normalizeBase(baseUrl, fallback) {
     return base || fb;
 }
 
-/** 当前选的是不是 Breeze Blue */
-function isBreeze(s) {
-    return String(s.provider || '') === 'breeze';
-}
-
-/** 当前服务商要用的 Key */
+/** 当前要用的 Key */
 function activeKey(s) {
-    return isBreeze(s) ? String(s.breezeKey || '').trim() : String(s.apiKey || '').trim();
+    return String(s.apiKey || '').trim();
 }
 
-/** 当前服务商要用的 Base URL */
+/** 当前要用的 Base URL */
 function activeBase(s) {
-    return normalizeBase(isBreeze(s) ? s.breezeBaseUrl : s.baseUrl, isBreeze(s) ? BREEZE_BASE : EL_BASE);
+    return normalizeBase(s.baseUrl, EL_BASE);
 }
 
-/** 单段字符上限：Breeze 单请求默认 1000 字符，留点余量 */
-function maxCharsFor(s) {
-    return isBreeze(s) ? 900 : 3000;
+/** 单段字符上限：ElevenLabs 各模型都能吃几千字符，这里留 3000 余量 */
+function maxCharsFor() {
+    return 3000;
 }
 
 function buildHeaders(s) {
@@ -360,7 +345,7 @@ async function readError(res, s) {
         return '酒馆的 CORS 代理是关闭状态：把 SillyTavern 的 config.yaml 里 enableCorsProxy 改成 true（或启动加 --corsProxy），重启酒馆；或者把「请求通道」切回"直连"';
     }
     if (/Unsupported endpoint/i.test(raw || '') || /<title[^>]*>\s*(SillyTavern|TauriTavern)/i.test(raw || '')) {
-        return '这个酒馆没有 /proxy/ 转发口（旧版本或 TauriTavern 之类）。要么把「请求通道」切回"直连"，要么自己跑 proxy-server.js 再把节点选成"自定义 / 自建代理地址"';
+        return '这个酒馆没有 /proxy/ 转发口（旧版本或 TauriTavern 之类）。把「请求通道」切回"直连"，或自己跑 proxy-server.js 并把「API 地址」填成 http://127.0.0.1:8787';
     }
     if (res.status === 400 && /^unauthori[sz]ed$/i.test(res.statusText || '') && useTavernProxy(s || {})) {
         return 'HTTP 401：API Key 不对、或这个音色没有权限（经酒馆转发时，401 会被显示成 400 Unauthorized）。本次发送的是「' + keyFingerprint(s || {}) + '」';
@@ -369,7 +354,7 @@ async function readError(res, s) {
         let code = '';
         try { const d = JSON.parse(raw || '{}'); code = (d && d.code) || ''; } catch (e) { /* ignore */ }
         return 'HTTP 401' + (code ? ' ' + code : '') + '：服务端没认这个 Key。本次发送的是「' + keyFingerprint(s || {}) +
-            '」。常见原因：① Key 没填，或填到了另一家服务商的框里；② Key 是在另一站点申请的（国内站 api.breezeblue.cn 与 国际站 api.breeze.blue 是两套账号，Key 不通用）；③ Key 已被删除/重置；④ 复制不全或带空格';
+            '」。常见原因：① Key 没填或没保存住；② Key 已删除/重置；③ 复制不全、带空格或引号；④ 免费额度用完的账号有时也回 401/402';
     }
 
     if (detail && detail.length > 200) detail = detail.slice(0, 200) + '…';
@@ -387,18 +372,15 @@ function explainNetworkError(s, err) {
     if (useTavernProxy(s)) {
         return '连不上 ' + base + '（已经走酒馆转发）。先刷新一下酒馆页面；如果还不行，检查酒馆是否在运行、以及 config.yaml 里 enableCorsProxy 是否为 true';
     }
-    if (isBreeze(s) && !viaProxy) {
-        return '连不上 ' + base + '：这个节点没有开放跨域，浏览器直连会被拦。最省事的办法是把「请求通道」切成"经酒馆转发（/proxy）"——不需要跑任何程序，酒馆自己会转发；也可以换回国内节点 api.breezeblue.cn';
-    }
-    if (!isBreeze(s) && !viaProxy) {
-        return '连不上 ' + base + '。可以先试把「请求通道」切成"经酒馆转发（/proxy）"；还不行再自己跑 proxy-server.js，把「API 地址」改成 http://127.0.0.1:8787';
+    if (!viaProxy) {
+        return '连不上 ' + base + '。要么是网络到不了 ElevenLabs（国内直连常被墙），要么是跨域被拦。两个办法：① 把「请求通道」切成"经酒馆转发（/proxy）"（要求酒馆能出网）；② 自己跑 proxy-server.js，把「API 地址」改成 http://127.0.0.1:8787（代理机器要能出网）';
     }
     return raw + '（检查代理地址、端口，以及 proxy-server.js 是否还在运行）';
 }
 
 function checkReady(s) {
     if (!activeKey(s)) {
-        notify(isBreeze(s) ? '请先填写 Breeze Blue 的 API Key（brz_ 开头，breezeblue.cn → 工作台 → API 密钥）' : '请先填写 ElevenLabs API Key', 'error');
+        notify('请先填写 ElevenLabs API Key（elevenlabs.io → 头像 → API Keys，sk_ 开头）', 'error');
         return false;
     }
     if (!String(s.voiceId || '').trim()) {
@@ -410,7 +392,6 @@ function checkReady(s) {
 
 /** 实际使用的模型 ID：填了自定义就用自定义 */
 function resolveModel(s) {
-    if (isBreeze(s)) return String(s.breezeModel || '').trim() || 'breeze-tts-2-multilingual';
     const custom = String(s.modelCustom || '').trim();
     if (custom) return custom;
     return s.modelId || 'eleven_multilingual_v2';
@@ -423,12 +404,6 @@ function resolveModel(s) {
  * - 其它老模型：四个参数都发
  */
 function buildVoiceSettings(s, model) {
-    // Breeze 的 voice_settings 字段是另一套：guidance_scale / use_speaker_boost / speed / volume
-    // 我们只发 speaker boost，其余保持默认，避免把 ElevenLabs 的 stability 等字段发过去被拒
-    if (isBreeze(s)) {
-        return { use_speaker_boost: Boolean(s.speakerBoost) };
-    }
-
     const isV4 = /^eleven_v4/i.test(model);
     const isV3 = /^eleven_v3/i.test(model);
 
@@ -452,12 +427,8 @@ function buildVoiceSettings(s, model) {
 async function fetchChunk(text, s) {
     const model = resolveModel(s);
     const voice = encodeURIComponent(String(s.voiceId).trim());
-    const isBz = isBreeze(s);
 
-    // 两家的接口路径一样，都是 POST /v1/text-to-speech/{voice_id}
-    // 差别只在 output_format 取值与 voice_settings 结构
-    const url = activeBase(s) + '/v1/text-to-speech/' + voice +
-        (isBz ? '?output_format=mp3_24000_128' : '?output_format=mp3_44100_128');
+    const url = activeBase(s) + '/v1/text-to-speech/' + voice + '?output_format=mp3_44100_128';
     const req = await prepareRequest(url, s, {
         'Content-Type': 'application/json',
         'Accept': 'audio/mpeg',
@@ -468,8 +439,7 @@ async function fetchChunk(text, s) {
         model_id: model,
         voice_settings: buildVoiceSettings(s, model),
     };
-    // Breeze：不发 language_code，避免后端对 >500 字的中文请求再切段、插 0.25s 静音
-    if (!isBz && String(s.languageCode || '').trim()) {
+    if (String(s.languageCode || '').trim()) {
         body.language_code = String(s.languageCode).trim();
     }
 
@@ -785,24 +755,16 @@ const settingsHtml = `
 <div id="el-tts-settings" class="el-tts-settings">
   <div class="inline-drawer">
     <div class="inline-drawer-toggle inline-drawer-header">
-      <b>正文朗读（ElevenLabs / Breeze Blue）</b>
+      <b>正文朗读（ElevenLabs）</b>
       <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
     <div class="inline-drawer-content">
 
       <div class="el-row">
-        <label for="el_provider">服务商</label>
-        <select id="el_provider" class="text_pole">
-          <option value="elevenlabs">ElevenLabs（官方）</option>
-          <option value="breeze">Breeze Blue（breezeblue.cn，便宜、国内直连）</option>
-        </select>
-      </div>
-
-      <div class="el-row">
         <label for="el_channel">请求通道</label>
         <select id="el_channel" class="text_pole">
-          <option value="direct">直连（浏览器直接请求服务商）</option>
-          <option value="tavern">经酒馆转发 /proxy（国际站、跨域被拦时用）</option>
+          <option value="direct">直连（浏览器直接请求 ElevenLabs）</option>
+          <option value="tavern">经酒馆转发 /proxy（浏览器被拦时用）</option>
         </select>
       </div>
 
@@ -813,32 +775,6 @@ const settingsHtml = `
       <div class="el-row" id="el_base_url_row">
         <label for="el_base_url">API 地址</label>
         <input id="el_base_url" class="text_pole" type="text" placeholder="https://api.elevenlabs.io">
-      </div>
-
-      <div class="el-row" id="el_breeze_key_row">
-        <label for="el_breeze_key">Breeze Key</label>
-        <input id="el_breeze_key" class="text_pole" type="password" autocomplete="off" placeholder="brz_xxxxxxxxxxxx（breezeblue.cn → 工作台 → API 密钥）">
-      </div>
-      <div class="el-row" id="el_breeze_base_row">
-        <label for="el_breeze_node">Breeze 节点</label>
-        <select id="el_breeze_node" class="text_pole">
-          <option value="https://api.breezeblue.cn">国内节点 api.breezeblue.cn（可直接连，推荐）</option>
-          <option value="https://api.breeze.blue">国际节点 api.breeze.blue（没开跨域，需代理）</option>
-          <option value="https://api.breezeblue.ai">国际备用 api.breezeblue.ai（没开跨域，需代理）</option>
-          <option value="custom">自定义 / 代理地址</option>
-        </select>
-      </div>
-      <div class="el-row" id="el_breeze_url_row" style="display:none">
-        <label for="el_breeze_base_url">地址</label>
-        <input id="el_breeze_base_url" class="text_pole" type="text" placeholder="http://127.0.0.1:8787/breeze-global">
-      </div>
-      <div class="el-row" id="el_breeze_model_row">
-        <label for="el_breeze_model">Breeze 模型</label>
-        <select id="el_breeze_model" class="text_pole">
-          <option value="breeze-tts-2-multilingual">breeze-tts-2-multilingual（多语言，中文用这个）</option>
-          <option value="breeze-tts-2">breeze-tts-2（主模型，中文短句也可）</option>
-          <option value="breeze-tts-2.6">breeze-tts-2.6（较新，支持发音词典）</option>
-        </select>
       </div>
 
       <div class="el-row">
@@ -933,8 +869,7 @@ const settingsHtml = `
         每条消息按钮栏的小喇叭：第一下开始读（旁白、动作、台词全读），读的时候图标变成暂停，再点一下暂停，暂停时图标变回播放，点一下接着读。<br>
         右下角浮动条有「暂停 / 停止」两个按钮，读长段落时用它最省事。<br>
         想一口气听下去，勾上「连读」，读完当前这条会自动接着读下一条 AI 回复。<br>
-        <b>连不上国际站怎么办</b>：把「请求通道」切成"经酒馆转发 /proxy"就行——酒馆自己有一个同源转发口（<code>/proxy/</code>），由酒馆服务端去访问上游，浏览器这边不算跨域，不用跑任何代理程序（前提：config.yaml 里 <code>enableCorsProxy: true</code>，默认是开的）。<br>
-        如果你更想自己可控，也可以在电脑/Termux 上跑附带的 proxy-server.js，把节点选成"自定义 / 自建代理地址"填 http://127.0.0.1:8787/breeze-global。
+        <b>连不上怎么办</b>：国内直连 api.elevenlabs.io 经常被墙。两个办法：① 把「请求通道」切成"经酒馆转发 /proxy"（要求你的酒馆服务器能出网）；② 在能出网的电脑/Termux 上跑附带的 proxy-server.js，把「API 地址」填成 http://127.0.0.1:8787。
       </small>
     </div>
   </div>
@@ -942,14 +877,9 @@ const settingsHtml = `
 
 function loadSettingsUI() {
     const s = getSettings();
-    $('#el_provider').val(isBreeze(s) ? 'breeze' : 'elevenlabs');
     $('#el_channel').val(useTavernProxy(s) ? 'tavern' : 'direct');
     $('#el_api_key').val(s.apiKey);
     $('#el_base_url').val(s.baseUrl || EL_BASE);
-    $('#el_breeze_key').val(s.breezeKey || '');
-    $('#el_breeze_base_url').val(s.breezeBaseUrl || BREEZE_BASE);
-    syncBreezeNodeUI();
-    $('#el_breeze_model').val(s.breezeModel || 'breeze-tts-2-multilingual');
     $('#el_voice_id').val(s.voiceId);
     $('#el_model').val(s.modelId);
     $('#el_model_custom').val(s.modelCustom || '');
@@ -982,46 +912,16 @@ function loadSettingsUI() {
     updateProviderUI();
 }
 
-/** 把当前地址同步到节点下拉：匹配不上已有节点就当“自定义”，并露出地址框 */
-function syncBreezeNodeUI() {
-    const s = getSettings();
-    const url = String(s.breezeBaseUrl || BREEZE_BASE).trim();
-    const matched = BREEZE_NODES.find((n) => n.value !== 'custom' && n.value === url);
-
-    if (matched) {
-        $('#el_breeze_node').val(matched.value);
-        $('#el_breeze_url_row').hide();
-    } else {
-        $('#el_breeze_node').val('custom');
-        $('#el_breeze_url_row').show();
-    }
-    $('#el_breeze_base_url').val(url);
-}
-
-/** 按当前服务商显示/隐藏对应输入框，并补默认地址 */
+/** 补默认地址、同步提示文案 */
 function updateProviderUI() {
     const s = getSettings();
-    const bz = isBreeze(s);
 
-    $('#el_provider').val(bz ? 'breeze' : 'elevenlabs');
-    $('#el_api_key_row, #el_base_url_row, #el_model_row, #el_model_custom_row').toggle(!bz);
-    $('#el_breeze_key_row, #el_breeze_base_row, #el_breeze_model_row').toggle(bz);
-
-    if (bz) {
-        if (!String(s.breezeBaseUrl || '').trim()) {
-            s.breezeBaseUrl = BREEZE_BASE;
-        }
-        syncBreezeNodeUI();
-        $('#el_provider_hint')
-            .text('Breeze Blue：路径与 ElevenLabs 相同（/v1/text-to-speech/{voice_id}）。国内节点 api.breezeblue.cn 开放了跨域、可直连；国际站 api.breeze.blue / api.breezeblue.ai 没开跨域，必须把「请求通道」选成"经酒馆转发"。单请求上限 1000 字符（这里按 900 切段）。计费：汉字 1 个 = 0.2 credit，充值 $3 得 1 万 credits。');
-    } else {
-        if (!String(s.baseUrl || '').trim()) {
-            s.baseUrl = EL_BASE;
-            $('#el_base_url').val(EL_BASE);
-        }
-        $('#el_provider_hint')
-            .text('v4 / v3 只吃 stability 和 similarity 两个参数，风格 style、Speaker Boost 会被忽略（不会报错）。');
+    if (!String(s.baseUrl || '').trim()) {
+        s.baseUrl = EL_BASE;
+        $('#el_base_url').val(EL_BASE);
     }
+    $('#el_provider_hint')
+        .text('v4 / v3 只吃 stability 和 similarity 两个参数，风格 style、Speaker Boost 会被忽略（不会报错）。');
 }
 
 /** 自检：酒馆的 /proxy/ 转发口到底能不能用（挑一个不需要 Key 也会回话的地址探一下） */
@@ -1071,8 +971,8 @@ async function probeWithHeaders(targetUrl, s, hdrs) {
     try {
         const d = JSON.parse(body);
         code = d.code || '';
-        if (d.api_key && d.api_key.credit_remaining !== undefined) {
-            extra = '额度 ' + d.api_key.credit_remaining + ' credits';
+        if (d.character_count !== undefined && d.character_limit !== undefined) {
+            extra = '已用 ' + d.character_count + ' / ' + d.character_limit + ' 字符';
         } else if (d.detail && typeof d.detail === 'string' && d.detail.length < 60) {
             extra = d.detail;
         }
@@ -1089,7 +989,7 @@ async function testKeyAuth() {
     const key = activeKey(s);
     const base = activeBase(s);
     const lines = [
-        '服务商 ' + (isBreeze(s) ? 'Breeze Blue' : 'ElevenLabs'),
+        'ElevenLabs',
         '地址 ' + base + (useTavernProxy(s) ? '（经酒馆转发）' : '（直连）'),
         keyFingerprint(s),
     ];
@@ -1099,8 +999,8 @@ async function testKeyAuth() {
         return;
     }
 
-    const voicesUrl = base + (isBreeze(s) ? '/v1/voices?page_size=1' : '/v1/voices');
-    const meUrl = base + (isBreeze(s) ? '/v1/api-keys/current' : '/v1/user/subscription');
+    const voicesUrl = base + '/v1/voices';
+    const meUrl = base + '/v1/user/subscription';
 
     const forms = [
         ['xi-api-key', { 'xi-api-key': key }],
@@ -1133,14 +1033,13 @@ async function testKeyAuth() {
 async function refreshVoices() {
     const s = getSettings();
     if (!activeKey(s)) {
-        notify('请先填写 ' + (isBreeze(s) ? 'Breeze Blue 的 API Key（brz_ 开头）' : 'ElevenLabs API Key'), 'error');
+        notify('请先填写 ElevenLabs API Key（sk_ 开头）', 'error');
         return;
     }
     const btn = $('#el_refresh_voices');
     btn.text('获取中…');
     try {
-        // Breeze 的 /v1/voices 支持 language_code=zh 过滤，中文项目直接只取其音色更省事
-        const url = activeBase(s) + (isBreeze(s) ? '/v1/voices?page_size=100&language_code=zh' : '/v1/voices');
+        const url = activeBase(s) + '/v1/voices';
         const req = await prepareRequest(url, s, { 'Accept': 'application/json' });
         const res = await fetch(req.url, { headers: req.headers });
         if (!res.ok) throw new Error(await readError(res, s));
@@ -1151,23 +1050,13 @@ async function refreshVoices() {
         sel.empty();
         sel.append(new Option('（选择音色）', ''));
         for (const v of voices) {
-            let extra = '';
-            if (isBreeze(s)) {
-                extra = [v.accent, v.gender, v.voice_type === 'personal' ? '我的音色' : ''].filter(Boolean).join(' · ');
-            } else {
-                const labels = v.labels || {};
-                extra = [labels.accent, labels.gender, v.category].filter(Boolean).join(' · ');
-            }
+            const labels = v.labels || {};
+            const extra = [labels.accent, labels.gender, v.category].filter(Boolean).join(' · ');
             sel.append(new Option((v.name || v.voice_id) + (extra ? '（' + extra + '）' : ''), v.voice_id));
         }
         if (s.voiceId) sel.val(s.voiceId);
 
-        // 中文音色可能为空，提示改用不过滤的列表
-        if (isBreeze(s) && voices.length === 0) {
-            notify('中文音色的列表是空的，可以改成不筛选：把「音色」下拉先空着，直接点「获取音色列表」再试，或手动填 Voice ID', 'warning', 9000);
-        } else {
-            notify('已获取 ' + voices.length + ' 个音色', 'success');
-        }
+        notify('已获取 ' + voices.length + ' 个音色', 'success');
     } catch (err) {
         notify('获取音色失败：' + explainNetworkError(s, err), 'error', 9000);
     } finally {
@@ -1182,29 +1071,8 @@ async function checkQuota() {
         return;
     }
 
-    // Breeze：额度是 credits，1 credit = 10 计费单位；汉字算 2 单位，也就是 1 个汉字 0.2 credit
-    if (isBreeze(s)) {
-        try {
-            const q = await prepareRequest(activeBase(s) + '/v1/api-keys/current', s, { 'Accept': 'application/json' });
-            const res = await fetch(q.url, { headers: q.headers });
-            if (!res.ok) throw new Error(await readError(res, s));
-            const d = await res.json();
-            const key = (d && d.api_key) || {};
-            const left = key.credit_remaining;
-            if (left === null || left === undefined) {
-                notify('这个 Key 没有设置额度上限，账户余额请看 breezeblue.cn 工作台的使用量页面', 'info', 9000);
-            } else {
-                const chars = Math.floor(Number(left) * 5); // 1 credit ≈ 5 个汉字
-                notify('Key 剩余 ' + left + ' credits ≈ 还能读约 ' + chars.toLocaleString() + ' 个汉字（已用 ' + (key.credit_used || 0) + '）', 'info', 10000);
-            }
-        } catch (err) {
-            notify('查询额度失败：' + (err && err.message ? err.message : err), 'error', 8000);
-        }
-        return;
-    }
-
     try {
-        const q = await prepareRequest(normalizeBase(s.baseUrl) + '/v1/user/subscription', s, { 'Accept': 'application/json' });
+        const q = await prepareRequest(activeBase(s) + '/v1/user/subscription', s, { 'Accept': 'application/json' });
         const res = await fetch(q.url, { headers: q.headers });
         if (!res.ok) throw new Error(await readError(res, s));
         const d = await res.json();
@@ -1223,74 +1091,16 @@ async function checkQuota() {
 function bindSettingsEvents() {
     const s = getSettings();
 
-    $('#el_provider').on('change', function () {
-        const next = String($(this).val() || 'elevenlabs');
-        const wasBreeze = isBreeze(s);
-
-        // 两家音色不通用（ElevenLabs 是 21m00Tcm…，Breeze 是 voc_xxx），切换时各存各的
-        if (wasBreeze) { s.breezeVoiceId = s.voiceId; s.breezeVoiceName = s.voiceName; }
-        else { s.elVoiceId = s.voiceId; s.elVoiceName = s.voiceName; }
-
-        s.provider = next === 'breeze' ? 'breeze' : 'elevenlabs';
-
-        if (isBreeze(s)) { s.voiceId = s.breezeVoiceId || ''; s.voiceName = s.breezeVoiceName || ''; }
-        else { s.voiceId = s.elVoiceId || ''; s.voiceName = s.elVoiceName || ''; }
-
-        $('#el_voice_id').val(s.voiceId);
-        $('#el_voice_select').val(s.voiceId);
-        if (isBreeze(s)) $('#el_breeze_model').val(s.breezeModel || 'breeze-tts-2-multilingual');
-        else $('#el_model').val(s.modelId);
-
-        saveSettingsDebounced();
-        updateProviderUI();
-        notify(isBreeze(s) ? '已切到 Breeze Blue：填 brz_ 开头的 Key，再点「获取音色列表」选中文音色' : '已切到 ElevenLabs', 'info', 5000);
-    });
     $('#el_channel').on('change', function () {
         const v = String($(this).val() || 'direct');
         s.proxyMode = v === 'tavern' ? 'tavern' : 'direct';
         saveSettingsDebounced();
         if (v === 'tavern') {
-            notify('已切到「经酒馆转发」：请求由酒馆服务端发出，不受跨域限制。正在自检通道…', 'info', 6000);
+            notify('已切到「经酒馆转发」：请求由酒馆服务端发出。正在自检通道…', 'info', 6000);
             probeTavernProxy();
         } else {
-            notify('已切回直连：浏览器直接请求服务商，只有开放了跨域的地址（如 api.breezeblue.cn）才通', 'info', 7000);
+            notify('已切回直连：浏览器直接请求 ElevenLabs', 'info', 7000);
         }
-    });
-    $('#el_breeze_key').on('input', function () {
-        s.breezeKey = String($(this).val() || '').trim();
-        saveSettingsDebounced();
-    });
-    $('#el_breeze_node').on('change', function () {
-        const v = String($(this).val() || '');
-        const node = BREEZE_NODES.find((n) => n.value === v);
-        if (v === 'custom') {
-            $('#el_breeze_url_row').show();
-            return;
-        }
-        s.breezeBaseUrl = v;
-        $('#el_breeze_base_url').val(v);
-        $('#el_breeze_url_row').hide();
-
-        // 节点自带通道建议：国际节点没开跨域 → 自动切到酒馆转发；国内节点 → 自动回直连
-        if (node && node.via === 'tavern' && !useTavernProxy(s)) {
-            s.proxyMode = 'tavern';
-            $('#el_channel').val('tavern');
-            notify('这个节点没开放跨域，已自动把「请求通道」切到"经酒馆转发"，不用跑任何程序。', 'info', 8000);
-            probeTavernProxy();
-        } else if (node && node.via === 'direct' && useTavernProxy(s)) {
-            s.proxyMode = 'direct';
-            $('#el_channel').val('direct');
-            notify('国内节点开了跨域，已自动切回"直连"（更少一层转发，出问题也好排查）。', 'info', 6000);
-        }
-        saveSettingsDebounced();
-    });
-    $('#el_breeze_base_url').on('input', function () {
-        s.breezeBaseUrl = String($(this).val() || '').trim() || BREEZE_BASE;
-        saveSettingsDebounced();
-    });
-    $('#el_breeze_model').on('change', function () {
-        s.breezeModel = String($(this).val() || 'breeze-tts-2-multilingual');
-        saveSettingsDebounced();
     });
 
     $('#el_api_key').on('input', function () {

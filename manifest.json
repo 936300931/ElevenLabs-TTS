@@ -1,11 +1,11 @@
 {
-  "display_name": "正文朗读（ElevenLabs / Breeze）",
+  "display_name": "正文朗读（ElevenLabs）",
   "loading_order": 30,
   "requires": [],
   "optional": [],
   "js": "index.js",
   "css": "style.css",
   "author": "local",
-  "version": "1.7.1",
-  "homePage": ""
+  "version": "1.8.0",
+  "homePage": "https://github.com/936300931/ElevenLabs-TTS"
 }
