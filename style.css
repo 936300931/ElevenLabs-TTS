@@ -1,0 +1,117 @@
+/* ElevenLabs 正文朗读 */
+
+.el-tts-settings .el-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 6px;
+}
+
+.el-tts-settings .el-row > label {
+    flex: 0 0 78px;
+    font-size: 0.9em;
+    opacity: 0.85;
+}
+
+.el-tts-settings .el-row > input,
+.el-tts-settings .el-row > select {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.el-tts-settings .el-btns {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: 8px 0 10px;
+}
+
+.el-tts-settings .el-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px 12px;
+    margin: 8px 0;
+}
+
+.el-tts-settings .el-slider {
+    display: flex;
+    flex-direction: column;
+    font-size: 0.85em;
+}
+
+.el-tts-settings .el-slider label {
+    display: flex;
+    justify-content: space-between;
+    opacity: 0.85;
+    margin-bottom: 2px;
+}
+
+.el-tts-settings .el-slider input[type="range"] {
+    width: 100%;
+}
+
+.el-tts-settings .el-hint {
+    display: block;
+    margin-top: 8px;
+    opacity: 0.7;
+    line-height: 1.5;
+}
+
+.el-tts-settings .checkbox_label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 4px;
+}
+
+/* 消息上的喇叭按钮 */
+.mes_button.el-tts-btn {
+    cursor: pointer;
+    opacity: 0.75;
+    transition: opacity 0.15s, color 0.15s;
+}
+
+.mes_button.el-tts-btn:hover {
+    opacity: 1;
+}
+
+.mes_button.el-tts-btn.el-tts-playing {
+    opacity: 1;
+    color: var(--SmartThemeQuoteColor, #4caf50);
+    animation: el-tts-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes el-tts-pulse {
+    0%, 100% { transform: scale(1); }
+    50% { transform: scale(1.18); }
+}
+
+/* 悬浮停止按钮 */
+#el-tts-floating {
+    position: fixed;
+    right: 16px;
+    bottom: 84px;
+    z-index: 30000;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 14px;
+    border-radius: 999px;
+    font-size: 0.85em;
+    cursor: pointer;
+    background: rgba(20, 20, 20, 0.82);
+    border: 1px solid var(--SmartThemeBorderColor, #555);
+    color: #fff;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+    backdrop-filter: blur(4px);
+}
+
+#el-tts-floating:hover {
+    background: rgba(40, 40, 40, 0.92);
+}
+
+@media (max-width: 640px) {
+    .el-tts-settings .el-grid {
+        grid-template-columns: 1fr;
+    }
+}

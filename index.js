@@ -1,0 +1,753 @@
+/*
+ * ElevenLabs 正文朗读 —— SillyTavern 第三方扩展
+ * 功能：把 AI 回复的正文清洗成适合朗读的纯文本，调用 ElevenLabs TTS 接口分段合成并顺序播放。
+ * 依赖：SillyTavern 1.10+ ；只需一个 ElevenLabs API Key。
+ */
+
+import { extension_settings, getContext } from '../../../extensions.js';
+import { saveSettingsDebounced, eventSource, event_types } from '../../../../script.js';
+
+const MODULE_NAME = 'elevenlabs-tts';
+const EXT_NAME = 'ElevenLabs 朗读';
+
+const defaultSettings = {
+    apiKey: '',
+    baseUrl: 'https://api.elevenlabs.io',
+    voiceId: '',
+    voiceName: '',
+    modelId: 'eleven_multilingual_v2',
+    stability: 0.5,
+    similarity: 0.75,
+    style: 0,
+    speakerBoost: true,
+    rate: 1.0,          // 播放倍速（本地调节，不消耗额度）
+    volume: 1.0,
+    maxChars: 1200,     // 单次请求最大字符数
+    autoRead: false,    // 新消息自动朗读
+    readMode: 'novel',  // novel=全文照读（默认，像听小说） / dialogue=只读台词
+    stripActions: false,// 全文模式下是否跳过 *动作描写* 的内容
+    chainRead: false,   // 读完这条接着读下一条 AI 回复
+};
+
+/* ---------------- 设置读写 ---------------- */
+
+function getSettings() {
+    if (!extension_settings[MODULE_NAME]) {
+        extension_settings[MODULE_NAME] = {};
+    }
+    const s = extension_settings[MODULE_NAME];
+    for (const key of Object.keys(defaultSettings)) {
+        if (s[key] === undefined) {
+            s[key] = defaultSettings[key];
+        }
+    }
+    return s;
+}
+
+/* ---------------- 运行时状态 ---------------- */
+
+let runToken = 0;            // 每次朗读/停止都自增，旧任务据此自行退出
+let currentAudio = null;
+let pendingFinish = null;
+const urlPool = new Set();
+let playingMesId = null;
+let chainCount = 0;          // 本轮连读了多长，防止误开连读把整本都读掉
+const MAX_CHAIN = 200;
+
+/** 找下一条可读的 AI 回复 */
+function findNextAiMessage(mesId) {
+    const chat = getContext().chat || [];
+    for (let i = mesId + 1; i < chat.length; i++) {
+        const m = chat[i];
+        if (!m || m.is_user || m.is_system) continue;
+        if (!String(m.mes || '').trim()) continue;
+        return i;
+    }
+    return null;
+}
+
+/** 用户主动发起朗读（重置连读计数） */
+function startReading(mesId) {
+    chainCount = 0;
+    speakMessage(mesId);
+}
+
+function clamp(v, min, max) {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return min;
+    return Math.min(max, Math.max(min, n));
+}
+
+function notify(text, type = 'info', timeOut = 4000) {
+    console.log('[EL-TTS]', text);
+    const t = window.toastr;
+    if (!t) return;
+    if (type === 'error') t.error(text, EXT_NAME, { timeOut });
+    else if (type === 'warning' || type === 'warn') t.warning(text, EXT_NAME, { timeOut });
+    else if (type === 'success') t.success(text, EXT_NAME, { timeOut });
+    else t.info(text, EXT_NAME, { timeOut });
+}
+
+/* ---------------- 文本清洗 ---------------- */
+
+function escapeRegExp(str) {
+    return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * 把消息正文变成适合朗读的纯文本。
+ * @param {string} raw 原始消息
+ * @param {object} s 设置
+ * @param {string} name 角色名
+ */
+function cleanText(raw, s, name) {
+    let t = String(raw || '');
+
+    // 1. 去掉角色名前缀 “名字：”“**名字：**”
+    if (name) {
+        const re = new RegExp('^\\s*\\**' + escapeRegExp(name) + '\\**\\s*[:：]\\s*', 'i');
+        t = t.replace(re, '');
+    }
+
+    // 2. 代码块、行内代码、HTML、宏、注释
+    t = t.replace(/```[\s\S]*?```/g, ' ');
+    t = t.replace(/~~~[\s\S]*?~~~/g, ' ');
+    t = t.replace(/`([^`\n]*)`/g, '$1');
+    t = t.replace(/<[^>]{1,200}>/g, ' ');
+    t = t.replace(/\{\{[^{}]*\}\}/g, ' ');
+    t = t.replace(/<!--[\s\S]*?-->/g, ' ');
+    // 方括号：去掉符号；[旁白]、[笑] 这类纯标签整段丢掉，长内容是正文则保留
+    t = t.replace(/[\[【]([^\[\]【】\n]{0,120})[\]】]/g, (m, inner) => {
+        const v = String(inner || '').trim();
+        if (!v) return ' ';
+        if (v.length <= 4 && !/[，。！？；：、,.!?;:]/.test(v)) return ' ';
+        return '\n' + v + '\n';
+    });
+    t = t.replace(/[\[\]【】]/g, ' ');
+
+    // 3. 动作/心理描写（*斜体*）：全文模式默认照读，只把星号去掉
+    if (s.stripActions) {
+        t = t.replace(/\*[^*\n]{0,600}\*/g, ' ');
+    }
+
+    // 4. 只读引号里的台词（可选模式）
+    if (s.readMode === 'dialogue') {
+        const quotes = [];
+        const re = /[“"「『]([^”"」』]{1,800})[”"」』]/g;
+        let m;
+        while ((m = re.exec(t)) !== null) {
+            const piece = m[1].trim();
+            if (piece) quotes.push(piece);
+        }
+        if (quotes.length) t = quotes.map((q) => q.replace(/[，、；,;]+$/, '')).join('\n');
+    }
+
+    // 5. Markdown 残留：标题符号、粗体/删除线/引用、列表符、链接
+    t = t.replace(/!\[[^\]]*\]\([^)]*\)/g, ' ');
+    t = t.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1');
+    t = t.replace(/^[ \t]*#{1,6}[ \t]*/gm, '');
+    t = t.replace(/^[ \t]*>[ \t]?/gm, '');
+    t = t.replace(/^[ \t]*[-+*][ \t]+/gm, '');
+    t = t.replace(/[*_~]{1,3}/g, '');
+    t = t.replace(/^\s*-{3,}\s*$/gm, '');
+    t = t.replace(/&nbsp;/gi, ' ');
+
+    // 6. 空白整理：中文之间不留空格，标点前不留空格；保留段落换行（换行在 ElevenLabs 里等于自然停顿）
+    t = t.replace(/\r/g, '');
+    t = t.replace(/[ \t]{2,}/g, ' ');
+    t = t.replace(/([\u4e00-\u9fa5])[ \t]+([\u4e00-\u9fa5])/g, '$1$2');
+    t = t.replace(/[ \t]+([，。！？；：、）」』”’])/g, '$1');
+    t = t.replace(/([（「『“‘])[ \t]+/g, '$1');
+    t = t.replace(/\n{2,}/g, '\n');
+    t = t.replace(/[ \t]*\n[ \t]*/g, '\n');
+    return t.trim();
+}
+
+/** 按句子切块，保证每块不超过 maxChars */
+function splitText(text, maxChars) {
+    const clean = String(text || '').trim();
+    if (!clean) return [];
+    if (clean.length <= maxChars) return [clean];
+
+    const sentences = clean.match(/[^。！？!?；;….\n]+[。！？!?；;….\n]?/g) || [clean];
+    const out = [];
+    let buf = '';
+
+    for (const sentence of sentences) {
+        if (sentence.length > maxChars) {
+            if (buf.trim()) { out.push(buf); buf = ''; }
+            for (let i = 0; i < sentence.length; i += maxChars) {
+                out.push(sentence.slice(i, i + maxChars));
+            }
+            continue;
+        }
+        if ((buf + sentence).length > maxChars) {
+            if (buf.trim()) out.push(buf);
+            buf = sentence;
+        } else {
+            buf += sentence;
+        }
+    }
+    if (buf.trim()) out.push(buf);
+    return out.map(x => x.trim()).filter(Boolean);
+}
+
+/* ---------------- 接口调用 ---------------- */
+
+function normalizeBase(baseUrl) {
+    const base = String(baseUrl || 'https://api.elevenlabs.io').trim().replace(/\/+$/, '');
+    return base || 'https://api.elevenlabs.io';
+}
+
+function buildHeaders(s) {
+    return {
+        'xi-api-key': String(s.apiKey || '').trim(),
+    };
+}
+
+async function readError(res) {
+    let detail = '';
+    try {
+        const raw = await res.text();
+        try {
+            const data = JSON.parse(raw);
+            const d = data && data.detail ? data.detail : data;
+            detail = typeof d === 'string' ? d : (d && d.message ? d.message : JSON.stringify(d));
+        } catch (e) {
+            detail = raw;
+        }
+    } catch (e) {
+        detail = '';
+    }
+    if (detail && detail.length > 200) detail = detail.slice(0, 200) + '…';
+    return 'HTTP ' + res.status + (detail ? '：' + detail : '');
+}
+
+function checkReady(s) {
+    if (!String(s.apiKey || '').trim()) {
+        notify('请先填写 ElevenLabs API Key', 'error');
+        return false;
+    }
+    if (!String(s.voiceId || '').trim()) {
+        notify('请先选择或填写 Voice ID', 'error');
+        return false;
+    }
+    return true;
+}
+
+async function fetchChunk(text, s) {
+    const url = normalizeBase(s.baseUrl) + '/v1/text-to-speech/' + encodeURIComponent(String(s.voiceId).trim()) + '?output_format=mp3_44100_128';
+    const body = {
+        text: text,
+        model_id: s.modelId || 'eleven_multilingual_v2',
+        voice_settings: {
+            stability: clamp(s.stability, 0, 1),
+            similarity_boost: clamp(s.similarity, 0, 1),
+            style: clamp(s.style, 0, 1),
+            use_speaker_boost: Boolean(s.speakerBoost),
+        },
+    };
+
+    const res = await fetch(url, {
+        method: 'POST',
+        headers: Object.assign({
+            'Content-Type': 'application/json',
+            'Accept': 'audio/mpeg',
+        }, buildHeaders(s)),
+        body: JSON.stringify(body),
+    });
+
+    if (!res.ok) {
+        throw new Error(await readError(res));
+    }
+    return await res.blob();
+}
+
+/* ---------------- 播放 ---------------- */
+
+function revokeAll() {
+    for (const u of urlPool) {
+        try { URL.revokeObjectURL(u); } catch (e) { /* ignore */ }
+    }
+    urlPool.clear();
+}
+
+function stopSpeaking() {
+    runToken++;
+    if (pendingFinish) {
+        const finish = pendingFinish;
+        pendingFinish = null;
+        finish();
+    }
+    if (currentAudio) {
+        try { currentAudio.pause(); } catch (e) { /* ignore */ }
+        try { currentAudio.src = ''; } catch (e) { /* ignore */ }
+        currentAudio = null;
+    }
+    revokeAll();
+    setPlayingUI(null);
+}
+
+function playBlob(blob) {
+    return new Promise((resolve) => {
+        const s = getSettings();
+        const url = URL.createObjectURL(blob);
+        urlPool.add(url);
+
+        const audio = new Audio(url);
+        currentAudio = audio;
+        audio.volume = clamp(s.volume, 0, 1);
+        audio.playbackRate = clamp(s.rate, 0.5, 2);
+
+        let finished = false;
+        const done = () => {
+            if (finished) return;
+            finished = true;
+            pendingFinish = null;
+            urlPool.delete(url);
+            try { URL.revokeObjectURL(url); } catch (e) { /* ignore */ }
+            if (currentAudio === audio) currentAudio = null;
+            resolve();
+        };
+
+        pendingFinish = done;
+        audio.onended = done;
+        audio.onerror = () => {
+            console.warn('[EL-TTS] 音频播放失败');
+            done();
+        };
+
+        const p = audio.play();
+        if (p && typeof p.catch === 'function') {
+            p.catch((err) => {
+                console.warn('[EL-TTS] play() 被拒绝：', err);
+                done();
+            });
+        }
+    });
+}
+
+function setPlayingUI(mesId) {
+    playingMesId = mesId;
+    document.querySelectorAll('.el-tts-btn').forEach((btn) => {
+        const mes = btn.closest('.mes');
+        const id = mes ? mes.getAttribute('mesid') : null;
+        const on = String(id) === String(mesId);
+        btn.classList.toggle('el-tts-playing', on);
+        const icon = btn.querySelector('i');
+        if (icon) {
+            icon.className = on ? 'fa-solid fa-stop' : 'fa-solid fa-volume-high';
+        }
+    });
+
+    const floating = document.getElementById('el-tts-floating');
+    if (floating) {
+        floating.style.display = mesId === null || mesId === undefined ? 'none' : 'flex';
+    }
+}
+
+/** 朗读某条消息 */
+async function speakMessage(mesId) {
+    const s = getSettings();
+    if (!checkReady(s)) return;
+
+    const chat = getContext().chat || [];
+    const msg = chat[Number(mesId)];
+    if (!msg) return;
+
+    const text = cleanText(msg.mes || '', s, msg.name);
+    if (!text) {
+        notify('这条消息没有可朗读的文字', 'warning');
+        return;
+    }
+
+    stopSpeaking();
+    const myToken = ++runToken;
+    setPlayingUI(Number(mesId));
+
+    const chunks = splitText(text, clamp(s.maxChars, 200, 3000));
+    let prefetch = null;
+    let chaining = false;
+
+    try {
+        for (let i = 0; i < chunks.length; i++) {
+            if (myToken !== runToken) return;
+
+            // 边播边预取下一段，减少停顿
+            const blob = await (prefetch || fetchChunk(chunks[i], s));
+            prefetch = null;
+            if (myToken !== runToken) return;
+
+            if (i + 1 < chunks.length) {
+                prefetch = fetchChunk(chunks[i + 1], s);
+                prefetch.catch(() => { /* 由下一轮 await 统一处理 */ });
+            }
+
+            await playBlob(blob);
+        }
+
+        // 连读：把后面还没读的 AI 回复接着读下去（听小说用）
+        if (s.chainRead && myToken === runToken && chainCount < MAX_CHAIN) {
+            const next = findNextAiMessage(Number(mesId));
+            if (next !== null) {
+                chainCount++;
+                chaining = true;
+                setTimeout(() => {
+                    if (myToken === runToken) speakMessage(next);
+                }, 300);
+                return;
+            }
+        }
+    } catch (err) {
+        console.error('[EL-TTS] 朗读失败：', err);
+        notify('朗读失败：' + (err && err.message ? err.message : err), 'error', 8000);
+    } finally {
+        if (prefetch) prefetch.catch(() => { });
+        if (!chaining && myToken === runToken) setPlayingUI(null);
+    }
+}
+
+/* ---------------- 消息按钮 ---------------- */
+
+function decorateMessage(mesId) {
+    const el = document.querySelector('.mes[mesid="' + mesId + '"]');
+    if (!el) return;
+    if (el.querySelector('.el-tts-btn')) return;
+
+    const container = el.querySelector('.mes_buttons');
+    if (!container) return;
+
+    const btn = document.createElement('div');
+    btn.className = 'mes_button el-tts-btn';
+    btn.title = '用 ElevenLabs 朗读这条消息';
+    btn.innerHTML = '<i class="fa-solid fa-volume-high"></i>';
+    btn.dataset.mesid = String(mesId);
+    container.appendChild(btn);
+}
+
+function decorateAllMessages() {
+    document.querySelectorAll('.mes').forEach((el) => {
+        const id = el.getAttribute('mesid');
+        if (id !== null && id !== '') decorateMessage(id);
+    });
+}
+
+/* ---------------- 设置面板 ---------------- */
+
+const settingsHtml = `
+<div id="el-tts-settings" class="el-tts-settings">
+  <div class="inline-drawer">
+    <div class="inline-drawer-toggle inline-drawer-header">
+      <b>ElevenLabs 正文朗读</b>
+      <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+    </div>
+    <div class="inline-drawer-content">
+
+      <div class="el-row">
+        <label for="el_api_key">API Key</label>
+        <input id="el_api_key" class="text_pole" type="password" autocomplete="off" placeholder="sk_xxxxxxxxxxxxxxxx">
+      </div>
+      <div class="el-row">
+        <label for="el_base_url">API 地址</label>
+        <input id="el_base_url" class="text_pole" type="text" placeholder="https://api.elevenlabs.io">
+      </div>
+
+      <div class="el-row">
+        <label for="el_voice_select">音色</label>
+        <select id="el_voice_select" class="text_pole">
+          <option value="">（先填 API Key，再点“获取音色列表”）</option>
+        </select>
+      </div>
+      <div class="el-row">
+        <label for="el_voice_id">Voice ID</label>
+        <input id="el_voice_id" class="text_pole" type="text" placeholder="例如 21m00Tcm4TlvDq8ikWAM">
+      </div>
+      <div class="el-btns">
+        <div id="el_refresh_voices" class="menu_button">获取音色列表</div>
+        <div id="el_check_quota" class="menu_button">查询额度</div>
+        <div id="el_stop" class="menu_button">停止朗读</div>
+      </div>
+
+      <div class="el-row">
+        <label for="el_model">模型</label>
+        <select id="el_model" class="text_pole">
+          <option value="eleven_multilingual_v2">eleven_multilingual_v2（多语言，中文推荐）</option>
+          <option value="eleven_turbo_v2_5">eleven_turbo_v2_5（快、省额度）</option>
+          <option value="eleven_flash_v2_5">eleven_flash_v2_5（最快）</option>
+          <option value="eleven_v3">eleven_v3（情绪最丰富）</option>
+          <option value="eleven_multilingual_v1">eleven_multilingual_v1</option>
+        </select>
+      </div>
+
+      <div class="el-grid">
+        <div class="el-slider">
+          <label>稳定度 stability <span id="el_stability_val">0.50</span></label>
+          <input id="el_stability" type="range" min="0" max="1" step="0.05">
+        </div>
+        <div class="el-slider">
+          <label>相似度 similarity <span id="el_similarity_val">0.75</span></label>
+          <input id="el_similarity" type="range" min="0" max="1" step="0.05">
+        </div>
+        <div class="el-slider">
+          <label>风格 style <span id="el_style_val">0.00</span></label>
+          <input id="el_style" type="range" min="0" max="1" step="0.05">
+        </div>
+        <div class="el-slider">
+          <label>播放倍速 <span id="el_rate_val">1.00</span></label>
+          <input id="el_rate" type="range" min="0.5" max="2" step="0.05">
+        </div>
+        <div class="el-slider">
+          <label>音量 <span id="el_volume_val">1.00</span></label>
+          <input id="el_volume" type="range" min="0" max="1" step="0.05">
+        </div>
+        <div class="el-slider">
+          <label for="el_max_chars">单段字符上限</label>
+          <input id="el_max_chars" class="text_pole" type="number" min="200" max="3000" step="100">
+        </div>
+      </div>
+
+      <div class="el-row">
+        <label for="el_read_mode">朗读内容</label>
+        <select id="el_read_mode" class="text_pole">
+          <option value="novel">全文照读（像听小说，推荐）</option>
+          <option value="dialogue">只读引号里的台词</option>
+        </select>
+      </div>
+
+      <label class="checkbox_label" for="el_auto_read">
+        <input id="el_auto_read" type="checkbox">
+        <span>新回复自动朗读</span>
+      </label>
+      <label class="checkbox_label" for="el_chain_read">
+        <input id="el_chain_read" type="checkbox">
+        <span>连读：读完这条接着读下一条 AI 回复</span>
+      </label>
+      <label class="checkbox_label" for="el_strip_actions">
+        <input id="el_strip_actions" type="checkbox">
+        <span>跳过 *动作/心理描写*（默认不跳，整段照读）</span>
+      </label>
+      <label class="checkbox_label" for="el_speaker_boost">
+        <input id="el_speaker_boost" type="checkbox">
+        <span>Speaker Boost（人声更清晰）</span>
+      </label>
+
+      <small class="el-hint">
+        每条消息按钮栏多了一个小喇叭，点一下从头读到尾（旁白、动作、台词全读）；再点一下停止。<br>
+        想一口气听下去，勾上「连读」，读完当前这条会自动接着读下一条 AI 回复。<br>
+        若浏览器拦截跨域，可在电脑/Termux 上运行附带的 proxy-server.js，并把“API 地址”改成 http://127.0.0.1:8787。
+      </small>
+    </div>
+  </div>
+</div>`;
+
+function loadSettingsUI() {
+    const s = getSettings();
+    $('#el_api_key').val(s.apiKey);
+    $('#el_base_url').val(s.baseUrl);
+    $('#el_voice_id').val(s.voiceId);
+    $('#el_model').val(s.modelId);
+    $('#el_read_mode').val(s.readMode === 'dialogue' ? 'dialogue' : 'novel');
+    $('#el_stability').val(s.stability);
+    $('#el_similarity').val(s.similarity);
+    $('#el_style').val(s.style);
+    $('#el_rate').val(s.rate);
+    $('#el_volume').val(s.volume);
+    $('#el_max_chars').val(s.maxChars);
+    $('#el_auto_read').prop('checked', Boolean(s.autoRead));
+    $('#el_chain_read').prop('checked', Boolean(s.chainRead));
+    $('#el_strip_actions').prop('checked', Boolean(s.stripActions));
+    $('#el_speaker_boost').prop('checked', Boolean(s.speakerBoost));
+
+    $('#el_stability_val').text(clamp(s.stability, 0, 1).toFixed(2));
+    $('#el_similarity_val').text(clamp(s.similarity, 0, 1).toFixed(2));
+    $('#el_style_val').text(clamp(s.style, 0, 1).toFixed(2));
+    $('#el_rate_val').text(clamp(s.rate, 0.5, 2).toFixed(2));
+    $('#el_volume_val').text(clamp(s.volume, 0, 1).toFixed(2));
+
+    if (s.voiceId && s.voiceName) {
+        const opt = document.createElement('option');
+        opt.value = s.voiceId;
+        opt.textContent = s.voiceName;
+        $('#el_voice_select').append(opt);
+        $('#el_voice_select').val(s.voiceId);
+    }
+}
+
+async function refreshVoices() {
+    const s = getSettings();
+    if (!String(s.apiKey || '').trim()) {
+        notify('请先填写 API Key', 'error');
+        return;
+    }
+    const btn = $('#el_refresh_voices');
+    btn.text('获取中…');
+    try {
+        const res = await fetch(normalizeBase(s.baseUrl) + '/v1/voices', { headers: buildHeaders(s) });
+        if (!res.ok) throw new Error(await readError(res));
+        const data = await res.json();
+        const voices = (data && data.voices) || [];
+        const sel = $('#el_voice_select');
+        sel.empty();
+        sel.append(new Option('（选择音色）', ''));
+        for (const v of voices) {
+            const labels = v.labels || {};
+            const extra = [labels.accent, labels.gender, v.category].filter(Boolean).join(' · ');
+            sel.append(new Option(v.name + (extra ? '（' + extra + '）' : ''), v.voice_id));
+        }
+        if (s.voiceId) sel.val(s.voiceId);
+        notify('已获取 ' + voices.length + ' 个音色', 'success');
+    } catch (err) {
+        notify('获取音色失败：' + (err && err.message ? err.message : err), 'error', 8000);
+    } finally {
+        btn.text('获取音色列表');
+    }
+}
+
+async function checkQuota() {
+    const s = getSettings();
+    if (!String(s.apiKey || '').trim()) {
+        notify('请先填写 API Key', 'error');
+        return;
+    }
+    try {
+        const res = await fetch(normalizeBase(s.baseUrl) + '/v1/user/subscription', { headers: buildHeaders(s) });
+        if (!res.ok) throw new Error(await readError(res));
+        const d = await res.json();
+        let reset = '—';
+        if (d && d.next_character_count_reset_unix) {
+            try {
+                reset = new Date(d.next_character_count_reset_unix * 1000).toLocaleDateString();
+            } catch (e) { /* ignore */ }
+        }
+        notify('已用 ' + d.character_count + ' / ' + d.character_limit + ' 字符，' + reset + ' 重置', 'info', 9000);
+    } catch (err) {
+        notify('查询额度失败：' + (err && err.message ? err.message : err), 'error', 8000);
+    }
+}
+
+function bindSettingsEvents() {
+    const s = getSettings();
+
+    $('#el_api_key').on('input', function () {
+        s.apiKey = String($(this).val() || '').trim();
+        saveSettingsDebounced();
+    });
+    $('#el_base_url').on('input', function () {
+        s.baseUrl = String($(this).val() || '').trim() || 'https://api.elevenlabs.io';
+        saveSettingsDebounced();
+    });
+    $('#el_voice_id').on('input', function () {
+        s.voiceId = String($(this).val() || '').trim();
+        saveSettingsDebounced();
+    });
+    $('#el_voice_select').on('change', function () {
+        const id = String($(this).val() || '');
+        if (!id) return;
+        s.voiceId = id;
+        s.voiceName = $(this).find('option:selected').text();
+        $('#el_voice_id').val(id);
+        saveSettingsDebounced();
+    });
+    $('#el_model').on('change', function () {
+        s.modelId = String($(this).val() || 'eleven_multilingual_v2');
+        saveSettingsDebounced();
+    });
+
+    const sliders = [
+        ['#el_stability', '#el_stability_val', 'stability'],
+        ['#el_similarity', '#el_similarity_val', 'similarity'],
+        ['#el_style', '#el_style_val', 'style'],
+        ['#el_rate', '#el_rate_val', 'rate'],
+        ['#el_volume', '#el_volume_val', 'volume'],
+    ];
+    for (const [inputSel, labelSel, key] of sliders) {
+        $(inputSel).on('input', function () {
+            const v = Number($(this).val());
+            s[key] = v;
+            $(labelSel).text(Number(v).toFixed(2));
+            saveSettingsDebounced();
+        });
+    }
+
+    $('#el_max_chars').on('input', function () {
+        s.maxChars = clamp($(this).val(), 200, 3000);
+        saveSettingsDebounced();
+    });
+
+    const toggles = [
+        ['#el_auto_read', 'autoRead'],
+        ['#el_chain_read', 'chainRead'],
+        ['#el_strip_actions', 'stripActions'],
+        ['#el_speaker_boost', 'speakerBoost'],
+    ];
+    for (const [sel, key] of toggles) {
+        $(sel).on('change', function () {
+            s[key] = Boolean($(this).prop('checked'));
+            saveSettingsDebounced();
+        });
+    }
+
+    $('#el_read_mode').on('change', function () {
+        s.readMode = String($(this).val() || 'novel');
+        saveSettingsDebounced();
+    });
+
+    $('#el_refresh_voices').on('click', refreshVoices);
+    $('#el_check_quota').on('click', checkQuota);
+    $('#el_stop').on('click', stopSpeaking);
+}
+
+/* ---------------- 事件绑定 ---------------- */
+
+function onMessageReceived(mesId) {
+    const s = getSettings();
+    if (!s.autoRead) return;
+    if (typeof mesId !== 'number') return;
+    const msg = (getContext().chat || [])[mesId];
+    if (!msg || msg.is_user || msg.is_system) return;
+    if (!String(s.apiKey || '').trim() || !String(s.voiceId || '').trim()) return;
+    setTimeout(() => startReading(mesId), 250);
+}
+
+jQuery(async () => {
+    const panel = $('#extensions_settings').length ? $('#extensions_settings') : $('#extensions_settings2');
+    panel.append(settingsHtml);
+    loadSettingsUI();
+    bindSettingsEvents();
+
+    // 悬浮停止按钮
+    if (!document.getElementById('el-tts-floating')) {
+        const floating = document.createElement('div');
+        floating.id = 'el-tts-floating';
+        floating.innerHTML = '<i class="fa-solid fa-stop"></i> 停止朗读';
+        floating.style.display = 'none';
+        floating.addEventListener('click', stopSpeaking);
+        document.body.appendChild(floating);
+    }
+
+    // 消息按钮点击
+    $(document).on('click', '.el-tts-btn', function (e) {
+        e.stopPropagation();
+        const mes = $(this).closest('.mes');
+        const id = mes.attr('mesid');
+        if (id === undefined || id === null || id === '') return;
+        if (String(playingMesId) === String(id)) {
+            stopSpeaking();
+        } else {
+            startReading(Number(id));
+        }
+    });
+
+    decorateAllMessages();
+
+    eventSource.on(event_types.CHARACTER_MESSAGE_RENDERED, (mesId) => decorateMessage(mesId));
+    eventSource.on(event_types.USER_MESSAGE_RENDERED, (mesId) => decorateMessage(mesId));
+    eventSource.on(event_types.MESSAGE_RECEIVED, onMessageReceived);
+    eventSource.on(event_types.MESSAGE_SWIPED, () => stopSpeaking());
+    eventSource.on(event_types.CHAT_CHANGED, () => {
+        stopSpeaking();
+        setTimeout(decorateAllMessages, 400);
+    });
+
+    console.log('[EL-TTS] 扩展已加载');
+});
