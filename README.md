@@ -24,17 +24,17 @@
 
 ## 二、安装：两种方式
 
-### 方式 A：用链接安装（和别人的扩展一样，需要先建一次仓库）
+### 方式 A：用链接安装（推荐）
 
-SillyTavern 的「安装扩展」按钮只认 **Git 仓库地址**（服务端执行 `git clone`），所以直接给一个 zip 链接是不行的，必须先把文件放进一个公开仓库。
+SillyTavern 的「安装扩展」按钮需要一个 **Git 仓库地址**（服务端执行 `git clone`）。本扩展已发布在：
 
-三步，手机浏览器也能做：
+```
+https://github.com/936300931/ElevenLabs-TTS
+```
 
-1. 打开 github.com → 右上 `+` → **New repository** → 名字填 `ElevenLabs-TTS` → 选 **Public** → Create。
-2. 进仓库 → **Add file → Upload files** → 把 `manifest.json`、`index.js`、`style.css` 三个文件一起上传 → Commit。
-3. 复制仓库地址，形如 `https://github.com/你的用户名/ElevenLabs-TTS`，到酒馆里：扩展（积木图标）→ **Install Extension** → 粘贴 → Install just for me。
+步骤：打开酒馆 → 点顶部扩展（积木图标）→ **Install Extension** → 粘贴上面的地址 → Install just for me → 装完重启酒馆、刷新页面。
 
-> 仓库必须是 **Public**，私有仓库 clone 会失败。装好后重启酒馆、刷新页面。
+> 想装到自己的仓库：Fork 或新建仓库上传这三个文件（`manifest.json`、`index.js`、`style.css`），仓库必须是 **Public**，私有仓库 clone 会失败。
 
 ### 方式 B：一行命令装（Termux / 电脑，不需要任何账号）
 
