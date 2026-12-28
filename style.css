@@ -86,32 +86,67 @@
     50% { transform: scale(1.18); }
 }
 
-/* 悬浮停止按钮 */
+/* 悬浮控制条 */
 #el-tts-floating {
     position: fixed;
     right: 16px;
-    bottom: 84px;
-    z-index: 30000;
+    bottom: 96px;
+    z-index: 999999;
+    display: flex;
+    align-items: stretch;
+    gap: 0;
+    border-radius: 999px;
+    overflow: hidden;
+    font-size: 0.9em;
+    cursor: pointer;
+    background: rgba(20, 20, 20, 0.86);
+    border: 1px solid var(--SmartThemeBorderColor, #555);
+    color: #fff;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+    backdrop-filter: blur(4px);
+    pointer-events: auto;
+    touch-action: manipulation;
+    user-select: none;
+}
+
+#el-tts-floating > span {
     display: flex;
     align-items: center;
     gap: 6px;
-    padding: 7px 14px;
-    border-radius: 999px;
-    font-size: 0.85em;
-    cursor: pointer;
-    background: rgba(20, 20, 20, 0.82);
-    border: 1px solid var(--SmartThemeBorderColor, #555);
-    color: #fff;
-    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
-    backdrop-filter: blur(4px);
+    padding: 9px 16px;
+    transition: background 0.15s;
 }
 
-#el-tts-floating:hover {
-    background: rgba(40, 40, 40, 0.92);
+#el-tts-floating > span:hover,
+#el-tts-floating > span:active {
+    background: rgba(255, 255, 255, 0.16);
+}
+
+#el-tts-floating .el-tts-stop {
+    border-left: 1px solid rgba(255, 255, 255, 0.22);
+}
+
+#el-tts-floating .el-tts-stop:hover {
+    background: rgba(220, 60, 60, 0.55);
+}
+
+.mes_button.el-tts-btn.el-tts-paused {
+    animation: none;
+    color: var(--SmartThemeQuoteColor, #ffc107);
 }
 
 @media (max-width: 640px) {
     .el-tts-settings .el-grid {
         grid-template-columns: 1fr;
+    }
+
+    #el-tts-floating {
+        bottom: 120px;
+        right: 10px;
+        font-size: 1em;
+    }
+
+    #el-tts-floating > span {
+        padding: 11px 18px;
     }
 }

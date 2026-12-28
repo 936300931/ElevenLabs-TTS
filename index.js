@@ -51,6 +51,9 @@ let currentAudio = null;
 let pendingFinish = null;
 const urlPool = new Set();
 let playingMesId = null;
+let paused = false;                     // 是否处于暂停态
+let resumeWaiters = [];                 // 暂停时等待“继续”的解挂点
+const audioPool = new Set();            // 所有还在用的 audio 元素，停止时逐个掐掉
 let chainCount = 0;          // 本轮连读了多长，防止误开连读把整本都读掉
 const MAX_CHAIN = 200;
 
@@ -272,20 +275,74 @@ function revokeAll() {
     urlPool.clear();
 }
 
+function flushResumeWaiters() {
+    const waiters = resumeWaiters;
+    resumeWaiters = [];
+    for (const w of waiters) {
+        try { w(); } catch (e) { /* ignore */ }
+    }
+}
+
+function waitIfPaused() {
+    if (!paused) return Promise.resolve();
+    return new Promise((resolve) => { resumeWaiters.push(resolve); });
+}
+
+/** 暂停：当前这句停在原地，后面的分段也不会再出声 */
+function pauseReading() {
+    if (playingMesId === null || playingMesId === undefined) {
+        notify('当前没有在朗读', 'info', 1500);
+        return;
+    }
+    paused = true;
+    for (const audio of audioPool) {
+        try { audio.pause(); } catch (e) { /* ignore */ }
+    }
+    setPlayingUI(playingMesId, 'paused');
+}
+
+/** 继续：从暂停处接着出声 */
+function resumeReading() {
+    if (!paused && (playingMesId === null || playingMesId === undefined)) return;
+    paused = false;
+    flushResumeWaiters();
+    for (const audio of audioPool) {
+        const p = audio.play();
+        if (p && typeof p.catch === 'function') {
+            p.catch(() => { /* ignore */ });
+        }
+    }
+    if (playingMesId !== null && playingMesId !== undefined) {
+        setPlayingUI(playingMesId, 'playing');
+    }
+}
+
+/** 硬停：把所有正在播/待播的音频全部掐掉，并让旧任务自行退出 */
 function stopSpeaking() {
     runToken++;
+    paused = false;
+    flushResumeWaiters();
+
     if (pendingFinish) {
         const finish = pendingFinish;
         pendingFinish = null;
         finish();
     }
+
+    for (const audio of audioPool) {
+        try { audio.pause(); } catch (e) { /* ignore */ }
+        try { audio.currentTime = 0; } catch (e) { /* ignore */ }
+        try { audio.removeAttribute('src'); audio.load(); } catch (e) { /* ignore */ }
+    }
+    audioPool.clear();
+
     if (currentAudio) {
         try { currentAudio.pause(); } catch (e) { /* ignore */ }
-        try { currentAudio.src = ''; } catch (e) { /* ignore */ }
         currentAudio = null;
     }
+
     revokeAll();
-    setPlayingUI(null);
+    setPlayingUI(null, 'idle');
 }
 
 function playBlob(blob) {
@@ -296,14 +353,17 @@ function playBlob(blob) {
 
         const audio = new Audio(url);
         currentAudio = audio;
+        audioPool.add(audio);
         audio.volume = clamp(s.volume, 0, 1);
         audio.playbackRate = clamp(s.rate, 0.5, 2);
+        audio.preload = 'auto';
 
         let finished = false;
         const done = () => {
             if (finished) return;
             finished = true;
             pendingFinish = null;
+            audioPool.delete(audio);
             urlPool.delete(url);
             try { URL.revokeObjectURL(url); } catch (e) { /* ignore */ }
             if (currentAudio === audio) currentAudio = null;
@@ -317,32 +377,49 @@ function playBlob(blob) {
             done();
         };
 
-        const p = audio.play();
-        if (p && typeof p.catch === 'function') {
-            p.catch((err) => {
-                console.warn('[EL-TTS] play() 被拒绝：', err);
-                done();
-            });
-        }
+        (async () => {
+            await waitIfPaused();          // 暂停态下先不播，等“继续”
+            if (finished) return;
+            const p = audio.play();
+            if (p && typeof p.catch === 'function') {
+                p.catch((err) => {
+                    console.warn('[EL-TTS] play() 被拒绝：', err);
+                    done();
+                });
+            }
+        })();
     });
 }
 
-function setPlayingUI(mesId) {
-    playingMesId = mesId;
+function setPlayingUI(mesId, state) {
+    playingMesId = (mesId === null || mesId === undefined) ? null : mesId;
+    const isPlaying = state === 'playing';
+    const isPaused = state === 'paused';
+    const active = isPlaying || isPaused;
+
     document.querySelectorAll('.el-tts-btn').forEach((btn) => {
         const mes = btn.closest('.mes');
         const id = mes ? mes.getAttribute('mesid') : null;
-        const on = String(id) === String(mesId);
+        const on = active && String(id) === String(mesId);
         btn.classList.toggle('el-tts-playing', on);
+        btn.classList.toggle('el-tts-paused', on && isPaused);
         const icon = btn.querySelector('i');
         if (icon) {
-            icon.className = on ? 'fa-solid fa-stop' : 'fa-solid fa-volume-high';
+            icon.className = on
+                ? (isPaused ? 'fa-solid fa-play' : 'fa-solid fa-pause')
+                : 'fa-solid fa-volume-high';
         }
     });
 
     const floating = document.getElementById('el-tts-floating');
     if (floating) {
-        floating.style.display = mesId === null || mesId === undefined ? 'none' : 'flex';
+        floating.style.display = active ? 'flex' : 'none';
+        const pauseBtn = floating.querySelector('.el-tts-pause');
+        if (pauseBtn) {
+            pauseBtn.innerHTML = isPaused
+                ? '<i class="fa-solid fa-play"></i> 继续'
+                : '<i class="fa-solid fa-pause"></i> 暂停';
+        }
     }
 }
 
@@ -362,8 +439,9 @@ async function speakMessage(mesId) {
     }
 
     stopSpeaking();
+    paused = false;
     const myToken = ++runToken;
-    setPlayingUI(Number(mesId));
+    setPlayingUI(Number(mesId), 'playing');
 
     const chunks = splitText(text, clamp(s.maxChars, 200, 3000));
     let prefetch = null;
@@ -403,7 +481,7 @@ async function speakMessage(mesId) {
         notify('朗读失败：' + (err && err.message ? err.message : err), 'error', 8000);
     } finally {
         if (prefetch) prefetch.catch(() => { });
-        if (!chaining && myToken === runToken) setPlayingUI(null);
+        if (!chaining && myToken === runToken) setPlayingUI(null, 'idle');
     }
 }
 
@@ -465,6 +543,7 @@ const settingsHtml = `
       <div class="el-btns">
         <div id="el_refresh_voices" class="menu_button">获取音色列表</div>
         <div id="el_check_quota" class="menu_button">查询额度</div>
+        <div id="el_pause" class="menu_button">暂停 / 继续</div>
         <div id="el_stop" class="menu_button">停止朗读</div>
       </div>
 
@@ -532,7 +611,8 @@ const settingsHtml = `
       </label>
 
       <small class="el-hint">
-        每条消息按钮栏多了一个小喇叭，点一下从头读到尾（旁白、动作、台词全读）；再点一下停止。<br>
+        每条消息按钮栏的小喇叭：第一下开始读（旁白、动作、台词全读），读的时候图标变成暂停，再点一下暂停，暂停时图标变回播放，点一下接着读。<br>
+        右下角浮动条有「暂停 / 停止」两个按钮，读长段落时用它最省事。<br>
         想一口气听下去，勾上「连读」，读完当前这条会自动接着读下一条 AI 回复。<br>
         若浏览器拦截跨域，可在电脑/Termux 上运行附带的 proxy-server.js，并把“API 地址”改成 http://127.0.0.1:8787。
       </small>
@@ -695,6 +775,10 @@ function bindSettingsEvents() {
     $('#el_refresh_voices').on('click', refreshVoices);
     $('#el_check_quota').on('click', checkQuota);
     $('#el_stop').on('click', stopSpeaking);
+    $('#el_pause').on('click', function () {
+        if (paused) resumeReading();
+        else pauseReading();
+    });
 }
 
 /* ---------------- 事件绑定 ---------------- */
@@ -715,24 +799,41 @@ jQuery(async () => {
     loadSettingsUI();
     bindSettingsEvents();
 
-    // 悬浮停止按钮
+    // 悬浮控制条（暂停/继续 + 停止）
     if (!document.getElementById('el-tts-floating')) {
         const floating = document.createElement('div');
         floating.id = 'el-tts-floating';
-        floating.innerHTML = '<i class="fa-solid fa-stop"></i> 停止朗读';
+        floating.innerHTML =
+            '<span class="el-tts-pause" role="button" tabindex="0"><i class="fa-solid fa-pause"></i> 暂停</span>' +
+            '<span class="el-tts-stop" role="button" tabindex="0"><i class="fa-solid fa-stop"></i> 停止</span>';
         floating.style.display = 'none';
-        floating.addEventListener('click', stopSpeaking);
         document.body.appendChild(floating);
+
+        $(floating).on('click', '.el-tts-pause', function (e) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (paused) resumeReading();
+            else pauseReading();
+        });
+        $(floating).on('click', '.el-tts-stop', function (e) {
+            e.preventDefault();
+            e.stopPropagation();
+            stopSpeaking();
+        });
     }
 
-    // 消息按钮点击
+    // 消息按钮：未读→开始读；读中→暂停；暂停→继续
     $(document).on('click', '.el-tts-btn', function (e) {
+        e.preventDefault();
         e.stopPropagation();
         const mes = $(this).closest('.mes');
         const id = mes.attr('mesid');
         if (id === undefined || id === null || id === '') return;
-        if (String(playingMesId) === String(id)) {
-            stopSpeaking();
+        const same = String(playingMesId) === String(id);
+        if (same && paused) {
+            resumeReading();
+        } else if (same) {
+            pauseReading();
         } else {
             startReading(Number(id));
         }
