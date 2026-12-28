@@ -11,13 +11,16 @@
  *   PORT=9000 node proxy-server.js
  *
  * 路由：
- *   /v1/*       → https://api.elevenlabs.io/v1/*   （兼容旧设置，默认）
- *   /el/v1/*    → https://api.elevenlabs.io/v1/*
- *   /breeze/*   → https://api.breezeblue.cn/*      （如 /breeze/v1/text-to-speech/voc_xxx）
+ *   /v1/*           → https://api.elevenlabs.io/v1/*   （兼容旧设置，默认）
+ *   /el/v1/*        → https://api.elevenlabs.io/v1/*
+ *   /breeze/*       → https://api.breezeblue.cn/*      （国内节点）
+ *   /breeze-global/*→ https://api.breeze.blue/*        （国际站，给没开跨域的节点用）
  *
  * 扩展里对应填：
  *   ElevenLabs：API 地址 = http://127.0.0.1:8787
- *   Breeze    ：Breeze 地址 = http://127.0.0.1:8787/breeze
+ *   Breeze    ：Breeze 节点选「自定义 / 代理地址」
+ *               国内走代理填 http://127.0.0.1:8787/breeze
+ *               国际站走代理填 http://127.0.0.1:8787/breeze-global
  * 手机浏览器访问时，如果代理跑在电脑上，把 127.0.0.1 换成电脑的局域网 IP。
  */
 
@@ -29,6 +32,7 @@ const PORT = Number(process.env.PORT || 8787);
 const UPSTREAMS = {
     eleven: 'api.elevenlabs.io',
     breeze: 'api.breezeblue.cn',
+    breezeGlobal: 'api.breeze.blue',
 };
 
 function cors(res) {
@@ -40,6 +44,10 @@ function cors(res) {
 
 /** 决定把请求转发到哪台服务器，以及去掉前缀后的路径 */
 function route(rawUrl) {
+    // 注意顺序：/breeze-global/ 必须先判，否则会被 /breeze/ 吃掉
+    if (rawUrl.startsWith('/breeze-global/')) {
+        return { host: UPSTREAMS.breezeGlobal, path: rawUrl.slice('/breeze-global'.length) };
+    }
     if (rawUrl.startsWith('/breeze/')) {
         return { host: UPSTREAMS.breeze, path: rawUrl.slice('/breeze'.length) };
     }
@@ -64,7 +72,7 @@ const server = http.createServer((req, res) => {
     if (!target) {
         cors(res);
         res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: '只支持 /v1/*、/el/*、/breeze/* 三类路径' }));
+        res.end(JSON.stringify({ error: '只支持 /v1/*、/el/*、/breeze/*、/breeze-global/* 四类路径' }));
         return;
     }
 
@@ -111,5 +119,6 @@ const server = http.createServer((req, res) => {
 server.listen(PORT, '0.0.0.0', () => {
     console.log('[EL-TTS proxy] 已启动：http://127.0.0.1:' + PORT);
     console.log('[EL-TTS proxy] ElevenLabs → API 地址填 http://127.0.0.1:' + PORT);
-    console.log('[EL-TTS proxy] Breeze    → Breeze 地址填 http://127.0.0.1:' + PORT + '/breeze');
+    console.log('[EL-TTS proxy] Breeze 国内 → Breeze 节点选「自定义」填 http://127.0.0.1:' + PORT + '/breeze');
+    console.log('[EL-TTS proxy] Breeze 国际 → Breeze 节点选「自定义」填 http://127.0.0.1:' + PORT + '/breeze-global');
 });

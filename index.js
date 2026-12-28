@@ -210,6 +210,15 @@ function splitText(text, maxChars) {
 const EL_BASE = 'https://api.elevenlabs.io';
 const BREEZE_BASE = 'https://api.breezeblue.cn';   // 国内节点，已开放跨域，浏览器可直连
 
+// Breeze Blue 的几个可用节点（同一套接口，只是域名不同）
+// 只有 api.breezeblue.cn 开了跨域；另外两个要用 proxy-server.js 转发
+const BREEZE_NODES = [
+    { value: BREEZE_BASE, label: '国内节点 api.breezeblue.cn（可直接连，推荐）', direct: true },
+    { value: 'https://api.breeze.blue', label: '国际节点 api.breeze.blue（没开跨域，需代理）', direct: false },
+    { value: 'https://api.breezeblue.ai', label: '国际备用 api.breezeblue.ai（没开跨域，需代理）', direct: false },
+    { value: 'custom', label: '自定义 / 代理地址', direct: true },
+];
+
 function normalizeBase(baseUrl, fallback) {
     const fb = fallback || EL_BASE;
     const base = String(baseUrl || fb).trim().replace(/\/+$/, '');
@@ -259,6 +268,23 @@ async function readError(res) {
     }
     if (detail && detail.length > 200) detail = detail.slice(0, 200) + '…';
     return 'HTTP ' + res.status + (detail ? '：' + detail : '');
+}
+
+/** 把 Failed to fetch 这类错误翻译成人话：多半是跨域被拦，或者地址填错了 */
+function explainNetworkError(s, err) {
+    const raw = err && err.message ? err.message : String(err);
+    if (!/Failed to fetch|NetworkError|Load failed|fetch failed/i.test(raw)) return raw;
+
+    const base = activeBase(s);
+    const viaProxy = /127\.0\.0\.1|localhost|192\.168\.|^http:\/\/10\.|:\/8787|\/8787/i.test(base);
+
+    if (isBreeze(s) && !viaProxy) {
+        return '连不上 ' + base + '。这个节点没开放跨域，浏览器直连会被拦。两个办法：① 把「Breeze 节点」换成"国内节点 api.breezeblue.cn"；② 想用国际站，先在本机跑 proxy-server.js，Node/地址选"自定义 / 代理地址"并填 http://127.0.0.1:8787/breeze-global';
+    }
+    if (!isBreeze(s) && !viaProxy) {
+        return '连不上 ' + base + '。可能是跨域或网络问题：改填代理地址 http://127.0.0.1:8787 并运行 proxy-server.js';
+    }
+    return raw + '（检查代理地址、端口，以及 proxy-server.js 是否还在运行）';
 }
 
 function checkReady(s) {
@@ -608,7 +634,7 @@ async function speakMessage(mesId) {
         }
     } catch (err) {
         console.error('[EL-TTS] 朗读失败：', err);
-        notify('朗读失败：' + (err && err.message ? err.message : err), 'error', 8000);
+        notify('朗读失败：' + explainNetworkError(s, err), 'error', 9000);
     } finally {
         if (prefetch) prefetch.catch(() => { });
         if (!chaining && myToken === runToken) setPlayingUI(null, 'idle');
@@ -673,8 +699,17 @@ const settingsHtml = `
         <input id="el_breeze_key" class="text_pole" type="password" autocomplete="off" placeholder="brz_xxxxxxxxxxxx（breezeblue.cn → 工作台 → API 密钥）">
       </div>
       <div class="el-row" id="el_breeze_base_row">
-        <label for="el_breeze_base_url">Breeze 地址</label>
-        <input id="el_breeze_base_url" class="text_pole" type="text" placeholder="https://api.breezeblue.cn">
+        <label for="el_breeze_node">Breeze 节点</label>
+        <select id="el_breeze_node" class="text_pole">
+          <option value="https://api.breezeblue.cn">国内节点 api.breezeblue.cn（可直接连，推荐）</option>
+          <option value="https://api.breeze.blue">国际节点 api.breeze.blue（没开跨域，需代理）</option>
+          <option value="https://api.breezeblue.ai">国际备用 api.breezeblue.ai（没开跨域，需代理）</option>
+          <option value="custom">自定义 / 代理地址</option>
+        </select>
+      </div>
+      <div class="el-row" id="el_breeze_url_row" style="display:none">
+        <label for="el_breeze_base_url">地址</label>
+        <input id="el_breeze_base_url" class="text_pole" type="text" placeholder="http://127.0.0.1:8787/breeze-global">
       </div>
       <div class="el-row" id="el_breeze_model_row">
         <label for="el_breeze_model">Breeze 模型</label>
@@ -789,6 +824,7 @@ function loadSettingsUI() {
     $('#el_base_url').val(s.baseUrl || EL_BASE);
     $('#el_breeze_key').val(s.breezeKey || '');
     $('#el_breeze_base_url').val(s.breezeBaseUrl || BREEZE_BASE);
+    syncBreezeNodeUI();
     $('#el_breeze_model').val(s.breezeModel || 'breeze-tts-2-multilingual');
     $('#el_voice_id').val(s.voiceId);
     $('#el_model').val(s.modelId);
@@ -822,6 +858,22 @@ function loadSettingsUI() {
     updateProviderUI();
 }
 
+/** 把当前地址同步到节点下拉：匹配不上已有节点就当“自定义”，并露出地址框 */
+function syncBreezeNodeUI() {
+    const s = getSettings();
+    const url = String(s.breezeBaseUrl || BREEZE_BASE).trim();
+    const matched = BREEZE_NODES.find((n) => n.value !== 'custom' && n.value === url);
+
+    if (matched) {
+        $('#el_breeze_node').val(matched.value);
+        $('#el_breeze_url_row').hide();
+    } else {
+        $('#el_breeze_node').val('custom');
+        $('#el_breeze_url_row').show();
+    }
+    $('#el_breeze_base_url').val(url);
+}
+
 /** 按当前服务商显示/隐藏对应输入框，并补默认地址 */
 function updateProviderUI() {
     const s = getSettings();
@@ -834,8 +886,8 @@ function updateProviderUI() {
     if (bz) {
         if (!String(s.breezeBaseUrl || '').trim()) {
             s.breezeBaseUrl = BREEZE_BASE;
-            $('#el_breeze_base_url').val(BREEZE_BASE);
         }
+        syncBreezeNodeUI();
         $('#el_provider_hint')
             .text('Breeze Blue：路径与 ElevenLabs 相同（/v1/text-to-speech/{voice_id}），国内节点已开放跨域，可浏览器直连；单请求上限 1000 字符（这里按 900 切段）。计费：汉字 1 个 = 0.2 credit，充值 $3 得 1 万 credits。');
     } else {
@@ -886,11 +938,7 @@ async function refreshVoices() {
             notify('已获取 ' + voices.length + ' 个音色', 'success');
         }
     } catch (err) {
-        let msg = err && err.message ? err.message : String(err);
-        if (/Failed to fetch|NetworkError|Load failed/i.test(msg)) {
-            msg += '（连接不上接口：检查 API 地址是否可访问；浏览器直连 ElevenLabs 被拦时用 proxy-server.js）';
-        }
-        notify('获取音色失败：' + msg, 'error', 9000);
+        notify('获取音色失败：' + explainNetworkError(s, err), 'error', 9000);
     } finally {
         btn.text('获取音色列表');
     }
@@ -967,6 +1015,20 @@ function bindSettingsEvents() {
     $('#el_breeze_key').on('input', function () {
         s.breezeKey = String($(this).val() || '').trim();
         saveSettingsDebounced();
+    });
+    $('#el_breeze_node').on('change', function () {
+        const v = String($(this).val() || '');
+        if (v === 'custom') {
+            $('#el_breeze_url_row').show();
+            return;
+        }
+        s.breezeBaseUrl = v;
+        $('#el_breeze_base_url').val(v);
+        $('#el_breeze_url_row').hide();
+        saveSettingsDebounced();
+        if (v !== BREEZE_BASE) {
+            notify('这个节点没开放跨域，浏览器直连一定失败。要么换回国内节点，要么先跑 proxy-server.js，再选「自定义 / 代理地址」填 http://127.0.0.1:8787/breeze-global', 'warning', 10000);
+        }
     });
     $('#el_breeze_base_url').on('input', function () {
         s.breezeBaseUrl = String($(this).val() || '').trim() || BREEZE_BASE;
