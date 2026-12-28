@@ -1,26 +1,55 @@
 /*
- * ElevenLabs 本地代理（可选）
- * 作用：把浏览器请求转发到 api.elevenlabs.io，解决跨域拦截，并让 API Key 不出现在浏览器网络面板里。
+ * 正文朗读本地代理（可选，一般用不到）
  *
- * 用法（电脑或 Termux 里都行，不用装依赖）：
- *   node proxy-server.js           # 默认监听 http://127.0.0.1:8787
+ * 什么时候用：
+ *   - ElevenLabs 官方接口在浏览器里被跨域拦了（Failed to fetch）
+ *   - 想自己再加一层转发 / 换签名
+ *   Breeze Blue（api.breezeblue.cn）已经开放跨域，浏览器可以直连，不需要这个代理。
+ *
+ * 用法（电脑或 Termux 里都行，不装任何依赖）：
+ *   node proxy-server.js               # 默认监听 http://127.0.0.1:8787
  *   PORT=9000 node proxy-server.js
  *
- * 然后在扩展设置里把「API 地址」改成 http://127.0.0.1:8787
- * 手机浏览器访问时，如果代理跑在电脑上，需改成电脑的局域网 IP，如 http://192.168.1.20:8787
+ * 路由：
+ *   /v1/*       → https://api.elevenlabs.io/v1/*   （兼容旧设置，默认）
+ *   /el/v1/*    → https://api.elevenlabs.io/v1/*
+ *   /breeze/*   → https://api.breezeblue.cn/*      （如 /breeze/v1/text-to-speech/voc_xxx）
+ *
+ * 扩展里对应填：
+ *   ElevenLabs：API 地址 = http://127.0.0.1:8787
+ *   Breeze    ：Breeze 地址 = http://127.0.0.1:8787/breeze
+ * 手机浏览器访问时，如果代理跑在电脑上，把 127.0.0.1 换成电脑的局域网 IP。
  */
 
 const http = require('http');
 const https = require('https');
 
 const PORT = Number(process.env.PORT || 8787);
-const TARGET_HOST = 'api.elevenlabs.io';
+
+const UPSTREAMS = {
+    eleven: 'api.elevenlabs.io',
+    breeze: 'api.breezeblue.cn',
+};
 
 function cors(res) {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, xi-api-key');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, xi-api-key, authorization');
     res.setHeader('Access-Control-Max-Age', '86400');
+}
+
+/** 决定把请求转发到哪台服务器，以及去掉前缀后的路径 */
+function route(rawUrl) {
+    if (rawUrl.startsWith('/breeze/')) {
+        return { host: UPSTREAMS.breeze, path: rawUrl.slice('/breeze'.length) };
+    }
+    if (rawUrl.startsWith('/el/')) {
+        return { host: UPSTREAMS.eleven, path: rawUrl.slice('/el'.length) };
+    }
+    if (rawUrl.startsWith('/v1/')) {
+        return { host: UPSTREAMS.eleven, path: rawUrl };
+    }
+    return null;
 }
 
 const server = http.createServer((req, res) => {
@@ -31,10 +60,11 @@ const server = http.createServer((req, res) => {
         return;
     }
 
-    if (!req.url.startsWith('/v1/')) {
+    const target = route(req.url || '');
+    if (!target) {
         cors(res);
         res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: '仅支持 /v1/* 接口' }));
+        res.end(JSON.stringify({ error: '只支持 /v1/*、/el/*、/breeze/* 三类路径' }));
         return;
     }
 
@@ -43,19 +73,22 @@ const server = http.createServer((req, res) => {
         'accept': req.headers['accept'] || '*/*',
         'content-type': req.headers['content-type'] || 'application/json',
     };
+    if (req.headers['authorization']) headers['authorization'] = req.headers['authorization'];
 
     const upstream = https.request(
         {
-            hostname: TARGET_HOST,
+            hostname: target.host,
             port: 443,
-            path: req.url,
+            path: target.path,
             method: req.method,
             headers,
             timeout: 120000,
         },
         (upRes) => {
             cors(res);
-            res.writeHead(upRes.statusCode || 502, upRes.headers);
+            res.writeHead(upRes.statusCode || 502, {
+                'content-type': upRes.headers['content-type'] || 'application/octet-stream',
+            });
             upRes.pipe(res);
         },
     );
@@ -77,5 +110,6 @@ const server = http.createServer((req, res) => {
 
 server.listen(PORT, '0.0.0.0', () => {
     console.log('[EL-TTS proxy] 已启动：http://127.0.0.1:' + PORT);
-    console.log('[EL-TTS proxy] 扩展里把 API 地址填成这个地址即可。');
+    console.log('[EL-TTS proxy] ElevenLabs → API 地址填 http://127.0.0.1:' + PORT);
+    console.log('[EL-TTS proxy] Breeze    → Breeze 地址填 http://127.0.0.1:' + PORT + '/breeze');
 });

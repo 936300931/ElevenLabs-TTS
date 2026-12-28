@@ -62,6 +62,21 @@ public/scripts/extensions/third-party/ElevenLabs-TTS/manifest.json
 
 ## 三、配置（填 3 个值）
 
+先在最上面的 **服务商** 下拉里选一家：
+
+| 服务商 | Key 形如 | 地址 | 说明 |
+| --- | --- | --- | --- |
+| ElevenLabs（官方） | `sk_...` | `https://api.elevenlabs.io` | 情感最好，走国际网络 |
+| Breeze Blue | `brz_...` | `https://api.breezeblue.cn` | 便宜、国内直连，路径与 ElevenLabs 完全一致 |
+
+### 选 Breeze Blue 时
+
+1. 打开 breezeblue.cn → 工作台 → **API 密钥** → 新建，复制 `brz_...` 填进「Breeze Key」。
+2. 点 **获取音色列表**（会自动只取 `language_code=zh` 的中文音色）→ 选一个。
+3. **Breeze 模型** 建议留 `breeze-tts-2-multilingual`。
+
+### 选 ElevenLabs 时
+
 1. **API Key**：elevenlabs.io 登录 → 头像 → API Keys → 创建，形如 `sk_...`。
 2. 点 **获取音色列表** → 选一个音色（多语言模型下中文都能读）。
 3. **模型**：见下表，选好一次就会记住。
@@ -78,6 +93,8 @@ public/scripts/extensions/third-party/ElevenLabs-TTS/manifest.json
 
 小说口播参数建议：稳定度 0.4–0.55、相似度 0.75、风格 0–0.3、Speaker Boost 开、单段字符上限 1200。
 
+Breeze 的 `voice_settings` 是另一套字段（`guidance_scale` / `use_speaker_boost` / `speed` / `volume`），扩展只发 `use_speaker_boost`，其余保持服务端默认；**单请求上限 1000 字符**，所以 Breeze 模式下切段上限会自动收到 900，设置里填再大也会被压回 900。
+
 ---
 
 ## 四、使用
@@ -92,6 +109,7 @@ public/scripts/extensions/third-party/ElevenLabs-TTS/manifest.json
 
 ### 更新日志
 
+- **v1.5.0**：新增 **Breeze Blue（breezeblue.cn）** 服务商。接口路径与 ElevenLabs 一致（`POST /v1/text-to-speech/{voice_id}`，`xi-api-key` 鉴权），但请求体换成 Breeze 的 `voice_settings`（只发 `use_speaker_boost`）、不发 `language_code` 以避免服务端二次切段；单段字符上限自动收到 900；音色列表按中文过滤；额度查询读 `GET /v1/api-keys/current` 的 `credit_remaining`。两家 Key 与音色分开保存，切换服务商不会互相覆盖。
 - **v1.4.0**：修掉「按停止还在读 / 翻到下一条还在读上一条」的根因——停止时先硬停音频再取消任务（旧逻辑顺序颠倒，音频被提前从列表摘掉就掐不到了）；音频与停止钩子改为全页共享，重复安装两份扩展时任意一个停止按钮都能掐掉全部声音；换条（roll/Swipe）、开始生成、删除消息也会自动停；新增「诊断」按钮。
 - **v1.3.0**：新增 `eleven_v4` / `eleven_v4_turbo` 模型选项（以及 v3、v4 的参数兼容处理），新增「自定义模型」输入框，可填任意 model_id。
 - **v1.2.0**：重写播放控制。暂停真的会停住（含后续分段）、继续从原位置接着读；停止改为逐个掐断所有音频元素并清理，解决「按了停止还在读」的问题；浮动控制条加大、层级提到最上层，移动端更好点。
@@ -126,3 +144,26 @@ node proxy-server.js
 ## 七、说明
 
 SillyTavern 自带 TTS 也支持 ElevenLabs，但正文清洗规则不可控（动作、Markdown、括号标记都会念进去或念错）。这个扩展的价值在清洗规则、按条点读、连读、断句切块和本地代理。
+
+## 八、Breeze Blue 接口速查
+
+官方文档：<https://docs.breezeblue.ai>，控制台：<https://breezeblue.cn/app/api-keys>
+
+| 项目 | 值 |
+| --- | --- |
+| Base URL | `https://api.breezeblue.cn`（国内节点，已开放跨域）；海外 `https://api.breeze.blue` |
+| 合成 | `POST /v1/text-to-speech/{voice_id}?output_format=mp3_24000_128` |
+| 鉴权 | 头 `xi-api-key: brz_...`（也接受 `Authorization: Bearer`） |
+| 请求体 | `{"text": "...", "model_id": "breeze-tts-2-multilingual", "voice_settings": {"use_speaker_boost": true}}` |
+| 可选字段 | `language_code`（两位码，如 `zh`）、`instructions`（用同语言写表演指导）、`text_normalization` |
+| voice_settings | `guidance_scale` 1–10（默认 1）、`use_speaker_boost`、`speed` 0.5–2、`volume` 0.01–2 |
+| 模型 | `breeze-tts-2` / `breeze-tts-2-multilingual` / `breeze-tts-2.6`（后者支持发音词典） |
+| 音色列表 | `GET /v1/voices?page_size=100&language_code=zh` |
+| 额度 | `GET /v1/api-keys/current` → `api_key.credit_remaining` |
+| 文本上限 | 同步/流式/异步单请求 1000 字符（申请可到 2000），超长直接报错不截断 |
+| 计费 | 汉字/假名/谚文每字 2 计费单位，其它 1 单位；10 单位 = 1 credit。即 **1 个汉字 = 0.2 credit** |
+| 充值 | 10,000 credits = $3（最低 $5 起，$5 → 16,667 credits） |
+
+算下来中文约 **¥4.3 / 万汉字**（1 credit≈$0.0003，1 汉字=0.2 credit），比 ElevenLabs v4 便宜约 25%，比 Flash 略贵，但胜在国内直连、无需梯子。
+
+**注意**：`language_code: "zh"` 且非流式请求时，超过 500 字符的文本会被服务端再切成最多 5 段、段间插 0.25 秒静音（只计费一次）。本扩展主动不发 `language_code`，就是为了避免这层额外切分。

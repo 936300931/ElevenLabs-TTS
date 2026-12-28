@@ -11,6 +11,7 @@ const MODULE_NAME = 'elevenlabs-tts';
 const EXT_NAME = 'ElevenLabs 朗读';
 
 const defaultSettings = {
+    provider: 'elevenlabs', // elevenlabs | breeze
     apiKey: '',
     baseUrl: 'https://api.elevenlabs.io',
     voiceId: '',
@@ -28,6 +29,15 @@ const defaultSettings = {
     readMode: 'novel',  // novel=全文照读（默认，像听小说） / dialogue=只读台词
     stripActions: false,// 全文模式下是否跳过 *动作描写* 的内容
     chainRead: false,   // 读完这条接着读下一条 AI 回复
+
+    // ---- Breeze Blue（breezeblue.cn）----
+    breezeKey: '',
+    breezeBaseUrl: 'https://api.breezeblue.cn',
+    breezeModel: 'breeze-tts-2-multilingual',
+    breezeVoiceId: '',
+    breezeVoiceName: '',
+    elVoiceId: '',
+    elVoiceName: '',
 };
 
 /* ---------------- 设置读写 ---------------- */
@@ -197,14 +207,38 @@ function splitText(text, maxChars) {
 
 /* ---------------- 接口调用 ---------------- */
 
-function normalizeBase(baseUrl) {
-    const base = String(baseUrl || 'https://api.elevenlabs.io').trim().replace(/\/+$/, '');
-    return base || 'https://api.elevenlabs.io';
+const EL_BASE = 'https://api.elevenlabs.io';
+const BREEZE_BASE = 'https://api.breezeblue.cn';   // 国内节点，已开放跨域，浏览器可直连
+
+function normalizeBase(baseUrl, fallback) {
+    const fb = fallback || EL_BASE;
+    const base = String(baseUrl || fb).trim().replace(/\/+$/, '');
+    return base || fb;
+}
+
+/** 当前选的是不是 Breeze Blue */
+function isBreeze(s) {
+    return String(s.provider || '') === 'breeze';
+}
+
+/** 当前服务商要用的 Key */
+function activeKey(s) {
+    return isBreeze(s) ? String(s.breezeKey || '').trim() : String(s.apiKey || '').trim();
+}
+
+/** 当前服务商要用的 Base URL */
+function activeBase(s) {
+    return normalizeBase(isBreeze(s) ? s.breezeBaseUrl : s.baseUrl, isBreeze(s) ? BREEZE_BASE : EL_BASE);
+}
+
+/** 单段字符上限：Breeze 单请求默认 1000 字符，留点余量 */
+function maxCharsFor(s) {
+    return isBreeze(s) ? 900 : 3000;
 }
 
 function buildHeaders(s) {
     return {
-        'xi-api-key': String(s.apiKey || '').trim(),
+        'xi-api-key': activeKey(s),
     };
 }
 
@@ -216,6 +250,7 @@ async function readError(res) {
             const data = JSON.parse(raw);
             const d = data && data.detail ? data.detail : data;
             detail = typeof d === 'string' ? d : (d && d.message ? d.message : JSON.stringify(d));
+            if (data && data.code) detail = '[' + data.code + '] ' + detail;
         } catch (e) {
             detail = raw;
         }
@@ -227,8 +262,8 @@ async function readError(res) {
 }
 
 function checkReady(s) {
-    if (!String(s.apiKey || '').trim()) {
-        notify('请先填写 ElevenLabs API Key', 'error');
+    if (!activeKey(s)) {
+        notify(isBreeze(s) ? '请先填写 Breeze Blue 的 API Key（brz_ 开头，breezeblue.cn → 工作台 → API 密钥）' : '请先填写 ElevenLabs API Key', 'error');
         return false;
     }
     if (!String(s.voiceId || '').trim()) {
@@ -240,6 +275,7 @@ function checkReady(s) {
 
 /** 实际使用的模型 ID：填了自定义就用自定义 */
 function resolveModel(s) {
+    if (isBreeze(s)) return String(s.breezeModel || '').trim() || 'breeze-tts-2-multilingual';
     const custom = String(s.modelCustom || '').trim();
     if (custom) return custom;
     return s.modelId || 'eleven_multilingual_v2';
@@ -252,6 +288,12 @@ function resolveModel(s) {
  * - 其它老模型：四个参数都发
  */
 function buildVoiceSettings(s, model) {
+    // Breeze 的 voice_settings 字段是另一套：guidance_scale / use_speaker_boost / speed / volume
+    // 我们只发 speaker boost，其余保持默认，避免把 ElevenLabs 的 stability 等字段发过去被拒
+    if (isBreeze(s)) {
+        return { use_speaker_boost: Boolean(s.speakerBoost) };
+    }
+
     const isV4 = /^eleven_v4/i.test(model);
     const isV3 = /^eleven_v3/i.test(model);
 
@@ -274,12 +316,23 @@ function buildVoiceSettings(s, model) {
 
 async function fetchChunk(text, s) {
     const model = resolveModel(s);
-    const url = normalizeBase(s.baseUrl) + '/v1/text-to-speech/' + encodeURIComponent(String(s.voiceId).trim()) + '?output_format=mp3_44100_128';
+    const voice = encodeURIComponent(String(s.voiceId).trim());
+    const isBz = isBreeze(s);
+
+    // 两家的接口路径一样，都是 POST /v1/text-to-speech/{voice_id}
+    // 差别只在 output_format 取值与 voice_settings 结构
+    const url = activeBase(s) + '/v1/text-to-speech/' + voice +
+        (isBz ? '?output_format=mp3_24000_128' : '?output_format=mp3_44100_128');
+
     const body = {
         text: text,
         model_id: model,
         voice_settings: buildVoiceSettings(s, model),
     };
+    // Breeze：不发 language_code，避免后端对 >500 字的中文请求再切段、插 0.25s 静音
+    if (!isBz && String(s.languageCode || '').trim()) {
+        body.language_code = String(s.languageCode).trim();
+    }
 
     const res = await fetch(url, {
         method: 'POST',
@@ -520,7 +573,7 @@ async function speakMessage(mesId) {
     const myToken = ++runToken;
     setPlayingUI(Number(mesId), 'playing');
 
-    const chunks = splitText(text, clamp(s.maxChars, 200, 3000));
+    const chunks = splitText(text, clamp(s.maxChars, 200, maxCharsFor(s)));
     let prefetch = null;
     let chaining = false;
 
@@ -593,18 +646,43 @@ const settingsHtml = `
 <div id="el-tts-settings" class="el-tts-settings">
   <div class="inline-drawer">
     <div class="inline-drawer-toggle inline-drawer-header">
-      <b>ElevenLabs 正文朗读</b>
+      <b>正文朗读（ElevenLabs / Breeze Blue）</b>
       <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
     <div class="inline-drawer-content">
 
       <div class="el-row">
+        <label for="el_provider">服务商</label>
+        <select id="el_provider" class="text_pole">
+          <option value="elevenlabs">ElevenLabs（官方）</option>
+          <option value="breeze">Breeze Blue（breezeblue.cn，便宜、国内直连）</option>
+        </select>
+      </div>
+
+      <div class="el-row" id="el_api_key_row">
         <label for="el_api_key">API Key</label>
         <input id="el_api_key" class="text_pole" type="password" autocomplete="off" placeholder="sk_xxxxxxxxxxxxxxxx">
       </div>
-      <div class="el-row">
+      <div class="el-row" id="el_base_url_row">
         <label for="el_base_url">API 地址</label>
         <input id="el_base_url" class="text_pole" type="text" placeholder="https://api.elevenlabs.io">
+      </div>
+
+      <div class="el-row" id="el_breeze_key_row">
+        <label for="el_breeze_key">Breeze Key</label>
+        <input id="el_breeze_key" class="text_pole" type="password" autocomplete="off" placeholder="brz_xxxxxxxxxxxx（breezeblue.cn → 工作台 → API 密钥）">
+      </div>
+      <div class="el-row" id="el_breeze_base_row">
+        <label for="el_breeze_base_url">Breeze 地址</label>
+        <input id="el_breeze_base_url" class="text_pole" type="text" placeholder="https://api.breezeblue.cn">
+      </div>
+      <div class="el-row" id="el_breeze_model_row">
+        <label for="el_breeze_model">Breeze 模型</label>
+        <select id="el_breeze_model" class="text_pole">
+          <option value="breeze-tts-2-multilingual">breeze-tts-2-multilingual（多语言，中文用这个）</option>
+          <option value="breeze-tts-2">breeze-tts-2（主模型，中文短句也可）</option>
+          <option value="breeze-tts-2.6">breeze-tts-2.6（较新，支持发音词典）</option>
+        </select>
       </div>
 
       <div class="el-row">
@@ -625,7 +703,7 @@ const settingsHtml = `
         <div id="el_diag" class="menu_button" title="排查播放异常用">诊断</div>
       </div>
 
-      <div class="el-row">
+      <div class="el-row" id="el_model_row">
         <label for="el_model">模型</label>
         <select id="el_model" class="text_pole">
           <option value="eleven_v4">eleven_v4（v4，情感最强，适合小说长文）</option>
@@ -636,11 +714,11 @@ const settingsHtml = `
           <option value="eleven_turbo_v2_5">eleven_turbo_v2_5（旧版低延迟，已被 flash 取代）</option>
         </select>
       </div>
-      <div class="el-row">
+      <div class="el-row" id="el_model_custom_row">
         <label for="el_model_custom">自定义模型</label>
         <input id="el_model_custom" class="text_pole" type="text" placeholder="留空则用上面选的；有新模型可填 model_id">
       </div>
-      <small class="el-hint el-model-hint">v4 / v3 只吃 stability 和 similarity 两个参数，风格 style、Speaker Boost 会被忽略（不会报错）。</small>
+      <small class="el-hint" id="el_provider_hint">v4 / v3 只吃 stability 和 similarity 两个参数，风格 style、Speaker Boost 会被忽略（不会报错）。</small>
 
       <div class="el-grid">
         <div class="el-slider">
@@ -706,8 +784,12 @@ const settingsHtml = `
 
 function loadSettingsUI() {
     const s = getSettings();
+    $('#el_provider').val(isBreeze(s) ? 'breeze' : 'elevenlabs');
     $('#el_api_key').val(s.apiKey);
-    $('#el_base_url').val(s.baseUrl);
+    $('#el_base_url').val(s.baseUrl || EL_BASE);
+    $('#el_breeze_key').val(s.breezeKey || '');
+    $('#el_breeze_base_url').val(s.breezeBaseUrl || BREEZE_BASE);
+    $('#el_breeze_model').val(s.breezeModel || 'breeze-tts-2-multilingual');
     $('#el_voice_id').val(s.voiceId);
     $('#el_model').val(s.modelId);
     $('#el_model_custom').val(s.modelCustom || '');
@@ -736,33 +818,79 @@ function loadSettingsUI() {
         $('#el_voice_select').append(opt);
         $('#el_voice_select').val(s.voiceId);
     }
+
+    updateProviderUI();
+}
+
+/** 按当前服务商显示/隐藏对应输入框，并补默认地址 */
+function updateProviderUI() {
+    const s = getSettings();
+    const bz = isBreeze(s);
+
+    $('#el_provider').val(bz ? 'breeze' : 'elevenlabs');
+    $('#el_api_key_row, #el_base_url_row, #el_model_row, #el_model_custom_row').toggle(!bz);
+    $('#el_breeze_key_row, #el_breeze_base_row, #el_breeze_model_row').toggle(bz);
+
+    if (bz) {
+        if (!String(s.breezeBaseUrl || '').trim()) {
+            s.breezeBaseUrl = BREEZE_BASE;
+            $('#el_breeze_base_url').val(BREEZE_BASE);
+        }
+        $('#el_provider_hint')
+            .text('Breeze Blue：路径与 ElevenLabs 相同（/v1/text-to-speech/{voice_id}），国内节点已开放跨域，可浏览器直连；单请求上限 1000 字符（这里按 900 切段）。计费：汉字 1 个 = 0.2 credit，充值 $3 得 1 万 credits。');
+    } else {
+        if (!String(s.baseUrl || '').trim()) {
+            s.baseUrl = EL_BASE;
+            $('#el_base_url').val(EL_BASE);
+        }
+        $('#el_provider_hint')
+            .text('v4 / v3 只吃 stability 和 similarity 两个参数，风格 style、Speaker Boost 会被忽略（不会报错）。');
+    }
 }
 
 async function refreshVoices() {
     const s = getSettings();
-    if (!String(s.apiKey || '').trim()) {
-        notify('请先填写 API Key', 'error');
+    if (!activeKey(s)) {
+        notify('请先填写 ' + (isBreeze(s) ? 'Breeze Blue 的 API Key（brz_ 开头）' : 'ElevenLabs API Key'), 'error');
         return;
     }
     const btn = $('#el_refresh_voices');
     btn.text('获取中…');
     try {
-        const res = await fetch(normalizeBase(s.baseUrl) + '/v1/voices', { headers: buildHeaders(s) });
+        // Breeze 的 /v1/voices 支持 language_code=zh 过滤，中文项目直接只取其音色更省事
+        const url = activeBase(s) + (isBreeze(s) ? '/v1/voices?page_size=100&language_code=zh' : '/v1/voices');
+        const res = await fetch(url, { headers: buildHeaders(s) });
         if (!res.ok) throw new Error(await readError(res));
         const data = await res.json();
-        const voices = (data && data.voices) || [];
+        let voices = (data && data.voices) || [];
+
         const sel = $('#el_voice_select');
         sel.empty();
         sel.append(new Option('（选择音色）', ''));
         for (const v of voices) {
-            const labels = v.labels || {};
-            const extra = [labels.accent, labels.gender, v.category].filter(Boolean).join(' · ');
-            sel.append(new Option(v.name + (extra ? '（' + extra + '）' : ''), v.voice_id));
+            let extra = '';
+            if (isBreeze(s)) {
+                extra = [v.accent, v.gender, v.voice_type === 'personal' ? '我的音色' : ''].filter(Boolean).join(' · ');
+            } else {
+                const labels = v.labels || {};
+                extra = [labels.accent, labels.gender, v.category].filter(Boolean).join(' · ');
+            }
+            sel.append(new Option((v.name || v.voice_id) + (extra ? '（' + extra + '）' : ''), v.voice_id));
         }
         if (s.voiceId) sel.val(s.voiceId);
-        notify('已获取 ' + voices.length + ' 个音色', 'success');
+
+        // 中文音色可能为空，提示改用不过滤的列表
+        if (isBreeze(s) && voices.length === 0) {
+            notify('中文音色的列表是空的，可以改成不筛选：把「音色」下拉先空着，直接点「获取音色列表」再试，或手动填 Voice ID', 'warning', 9000);
+        } else {
+            notify('已获取 ' + voices.length + ' 个音色', 'success');
+        }
     } catch (err) {
-        notify('获取音色失败：' + (err && err.message ? err.message : err), 'error', 8000);
+        let msg = err && err.message ? err.message : String(err);
+        if (/Failed to fetch|NetworkError|Load failed/i.test(msg)) {
+            msg += '（连接不上接口：检查 API 地址是否可访问；浏览器直连 ElevenLabs 被拦时用 proxy-server.js）';
+        }
+        notify('获取音色失败：' + msg, 'error', 9000);
     } finally {
         btn.text('获取音色列表');
     }
@@ -770,10 +898,31 @@ async function refreshVoices() {
 
 async function checkQuota() {
     const s = getSettings();
-    if (!String(s.apiKey || '').trim()) {
+    if (!activeKey(s)) {
         notify('请先填写 API Key', 'error');
         return;
     }
+
+    // Breeze：额度是 credits，1 credit = 10 计费单位；汉字算 2 单位，也就是 1 个汉字 0.2 credit
+    if (isBreeze(s)) {
+        try {
+            const res = await fetch(activeBase(s) + '/v1/api-keys/current', { headers: buildHeaders(s) });
+            if (!res.ok) throw new Error(await readError(res));
+            const d = await res.json();
+            const key = (d && d.api_key) || {};
+            const left = key.credit_remaining;
+            if (left === null || left === undefined) {
+                notify('这个 Key 没有设置额度上限，账户余额请看 breezeblue.cn 工作台的使用量页面', 'info', 9000);
+            } else {
+                const chars = Math.floor(Number(left) * 5); // 1 credit ≈ 5 个汉字
+                notify('Key 剩余 ' + left + ' credits ≈ 还能读约 ' + chars.toLocaleString() + ' 个汉字（已用 ' + (key.credit_used || 0) + '）', 'info', 10000);
+            }
+        } catch (err) {
+            notify('查询额度失败：' + (err && err.message ? err.message : err), 'error', 8000);
+        }
+        return;
+    }
+
     try {
         const res = await fetch(normalizeBase(s.baseUrl) + '/v1/user/subscription', { headers: buildHeaders(s) });
         if (!res.ok) throw new Error(await readError(res));
@@ -792,6 +941,41 @@ async function checkQuota() {
 
 function bindSettingsEvents() {
     const s = getSettings();
+
+    $('#el_provider').on('change', function () {
+        const next = String($(this).val() || 'elevenlabs');
+        const wasBreeze = isBreeze(s);
+
+        // 两家音色不通用（ElevenLabs 是 21m00Tcm…，Breeze 是 voc_xxx），切换时各存各的
+        if (wasBreeze) { s.breezeVoiceId = s.voiceId; s.breezeVoiceName = s.voiceName; }
+        else { s.elVoiceId = s.voiceId; s.elVoiceName = s.voiceName; }
+
+        s.provider = next === 'breeze' ? 'breeze' : 'elevenlabs';
+
+        if (isBreeze(s)) { s.voiceId = s.breezeVoiceId || ''; s.voiceName = s.breezeVoiceName || ''; }
+        else { s.voiceId = s.elVoiceId || ''; s.voiceName = s.elVoiceName || ''; }
+
+        $('#el_voice_id').val(s.voiceId);
+        $('#el_voice_select').val(s.voiceId);
+        if (isBreeze(s)) $('#el_breeze_model').val(s.breezeModel || 'breeze-tts-2-multilingual');
+        else $('#el_model').val(s.modelId);
+
+        saveSettingsDebounced();
+        updateProviderUI();
+        notify(isBreeze(s) ? '已切到 Breeze Blue：填 brz_ 开头的 Key，再点「获取音色列表」选中文音色' : '已切到 ElevenLabs', 'info', 5000);
+    });
+    $('#el_breeze_key').on('input', function () {
+        s.breezeKey = String($(this).val() || '').trim();
+        saveSettingsDebounced();
+    });
+    $('#el_breeze_base_url').on('input', function () {
+        s.breezeBaseUrl = String($(this).val() || '').trim() || BREEZE_BASE;
+        saveSettingsDebounced();
+    });
+    $('#el_breeze_model').on('change', function () {
+        s.breezeModel = String($(this).val() || 'breeze-tts-2-multilingual');
+        saveSettingsDebounced();
+    });
 
     $('#el_api_key').on('input', function () {
         s.apiKey = String($(this).val() || '').trim();
@@ -839,7 +1023,7 @@ function bindSettingsEvents() {
     }
 
     $('#el_max_chars').on('input', function () {
-        s.maxChars = clamp($(this).val(), 200, 3000);
+        s.maxChars = clamp($(this).val(), 200, maxCharsFor(s));
         saveSettingsDebounced();
     });
 

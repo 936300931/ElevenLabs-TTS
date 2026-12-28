@@ -1,11 +1,11 @@
 {
-  "display_name": "ElevenLabs 正文朗读",
+  "display_name": "正文朗读（ElevenLabs / Breeze）",
   "loading_order": 30,
   "requires": [],
   "optional": [],
   "js": "index.js",
   "css": "style.css",
   "author": "local",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "homePage": ""
 }
