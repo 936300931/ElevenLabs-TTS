@@ -16,6 +16,7 @@ const defaultSettings = {
     voiceId: '',
     voiceName: '',
     modelId: 'eleven_multilingual_v2',
+    modelCustom: '',
     stability: 0.5,
     similarity: 0.75,
     style: 0,
@@ -238,17 +239,47 @@ function checkReady(s) {
     return true;
 }
 
+/** 实际使用的模型 ID：填了自定义就用自定义 */
+function resolveModel(s) {
+    const custom = String(s.modelCustom || '').trim();
+    if (custom) return custom;
+    return s.modelId || 'eleven_multilingual_v2';
+}
+
+/**
+ * 不同模型支持的参数不一样：
+ * - v4 / v4_turbo：只支持 stability + similarity（style、speaker boost 一律不发）
+ * - v3：同上，且 stability 只能取 0 / 0.5 / 1
+ * - 其它老模型：四个参数都发
+ */
+function buildVoiceSettings(s, model) {
+    const isV4 = /^eleven_v4/i.test(model);
+    const isV3 = /^eleven_v3/i.test(model);
+
+    let stability = clamp(s.stability, 0, 1);
+    if (isV3) {
+        stability = [0, 0.5, 1].reduce((best, v) => (Math.abs(v - stability) < Math.abs(best - stability) ? v : best), 0);
+    }
+
+    const vs = {
+        stability: stability,
+        similarity_boost: clamp(s.similarity, 0, 1),
+    };
+
+    if (!isV4 && !isV3) {
+        vs.style = clamp(s.style, 0, 1);
+        vs.use_speaker_boost = Boolean(s.speakerBoost);
+    }
+    return vs;
+}
+
 async function fetchChunk(text, s) {
+    const model = resolveModel(s);
     const url = normalizeBase(s.baseUrl) + '/v1/text-to-speech/' + encodeURIComponent(String(s.voiceId).trim()) + '?output_format=mp3_44100_128';
     const body = {
         text: text,
-        model_id: s.modelId || 'eleven_multilingual_v2',
-        voice_settings: {
-            stability: clamp(s.stability, 0, 1),
-            similarity_boost: clamp(s.similarity, 0, 1),
-            style: clamp(s.style, 0, 1),
-            use_speaker_boost: Boolean(s.speakerBoost),
-        },
+        model_id: model,
+        voice_settings: buildVoiceSettings(s, model),
     };
 
     const res = await fetch(url, {
@@ -550,13 +581,19 @@ const settingsHtml = `
       <div class="el-row">
         <label for="el_model">模型</label>
         <select id="el_model" class="text_pole">
-          <option value="eleven_multilingual_v2">eleven_multilingual_v2（多语言，中文推荐）</option>
-          <option value="eleven_turbo_v2_5">eleven_turbo_v2_5（快、省额度）</option>
-          <option value="eleven_flash_v2_5">eleven_flash_v2_5（最快）</option>
-          <option value="eleven_v3">eleven_v3（情绪最丰富）</option>
-          <option value="eleven_multilingual_v1">eleven_multilingual_v1</option>
+          <option value="eleven_v4">eleven_v4（v4，情感最强，适合小说长文）</option>
+          <option value="eleven_v4_turbo">eleven_v4_turbo（v4 Turbo，实时、延迟约 100ms）</option>
+          <option value="eleven_v3">eleven_v3（v3，表现力强）</option>
+          <option value="eleven_multilingual_v2">eleven_multilingual_v2（多语言，最稳定）</option>
+          <option value="eleven_flash_v2_5">eleven_flash_v2_5（最快、省额度）</option>
+          <option value="eleven_turbo_v2_5">eleven_turbo_v2_5（旧版低延迟，已被 flash 取代）</option>
         </select>
       </div>
+      <div class="el-row">
+        <label for="el_model_custom">自定义模型</label>
+        <input id="el_model_custom" class="text_pole" type="text" placeholder="留空则用上面选的；有新模型可填 model_id">
+      </div>
+      <small class="el-hint el-model-hint">v4 / v3 只吃 stability 和 similarity 两个参数，风格 style、Speaker Boost 会被忽略（不会报错）。</small>
 
       <div class="el-grid">
         <div class="el-slider">
@@ -626,6 +663,7 @@ function loadSettingsUI() {
     $('#el_base_url').val(s.baseUrl);
     $('#el_voice_id').val(s.voiceId);
     $('#el_model').val(s.modelId);
+    $('#el_model_custom').val(s.modelCustom || '');
     $('#el_read_mode').val(s.readMode === 'dialogue' ? 'dialogue' : 'novel');
     $('#el_stability').val(s.stability);
     $('#el_similarity').val(s.similarity);
@@ -730,6 +768,10 @@ function bindSettingsEvents() {
     });
     $('#el_model').on('change', function () {
         s.modelId = String($(this).val() || 'eleven_multilingual_v2');
+        saveSettingsDebounced();
+    });
+    $('#el_model_custom').on('input', function () {
+        s.modelCustom = String($(this).val() || '').trim();
         saveSettingsDebounced();
     });
 

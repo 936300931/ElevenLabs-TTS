@@ -64,7 +64,17 @@ public/scripts/extensions/third-party/ElevenLabs-TTS/manifest.json
 
 1. **API Key**：elevenlabs.io 登录 → 头像 → API Keys → 创建，形如 `sk_...`。
 2. 点 **获取音色列表** → 选一个音色（多语言模型下中文都能读）。
-3. **模型**：中文优先 `eleven_multilingual_v2`；省额度/要更快用 `eleven_turbo_v2_5`、`eleven_flash_v2_5`。
+3. **模型**：见下表，选好一次就会记住。
+
+| 模型 ID | 适合 | 单次上限 |
+| --- | --- | --- |
+| `eleven_v4` | 情感最丰富，长篇小说、有声书首选（有付费套餐就用这个） | 10 万字符 |
+| `eleven_v4_turbo` | v4 的实时版，延迟约 100ms，想立刻出声选它 | 10 万字符 |
+| `eleven_v3` | 表现力强，情绪戏多 | 5000 字符 |
+| `eleven_multilingual_v2` | 最稳、最不容易抽，中文兼容好 | 1 万字符 |
+| `eleven_flash_v2_5` | 最快、单价最低，试听省钱用 | 4 万字符 |
+
+**注意**：v4 / v3 只接受 `stability` 和 `similarity_boost` 两个参数，扩展在发请求时不会带 `style` 和 `speaker boost`（带了也会被忽略）；v3 的 stability 会被自动吸附到 0 / 0.5 / 1 三档。列表里没有的新模型，可以填在「自定义模型」框里直接用它的 model_id。
 
 小说口播参数建议：稳定度 0.4–0.55、相似度 0.75、风格 0–0.3、Speaker Boost 开、单段字符上限 1200。
 
@@ -82,6 +92,7 @@ public/scripts/extensions/third-party/ElevenLabs-TTS/manifest.json
 
 ### 更新日志
 
+- **v1.3.0**：新增 `eleven_v4` / `eleven_v4_turbo` 模型选项（以及 v3、v4 的参数兼容处理），新增「自定义模型」输入框，可填任意 model_id。
 - **v1.2.0**：重写播放控制。暂停真的会停住（含后续分段）、继续从原位置接着读；停止改为逐个掐断所有音频元素并清理，解决「按了停止还在读」的问题；浮动控制条加大、层级提到最上层，移动端更好点。
 - **v1.1.0**：默认全文照读（旁白/动作/对白），新增连读。
 
