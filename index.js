@@ -54,7 +54,6 @@ const urlPool = new Set();
 let playingMesId = null;
 let paused = false;                     // 是否处于暂停态
 let resumeWaiters = [];                 // 暂停时等待“继续”的解挂点
-const audioPool = new Set();            // 所有还在用的 audio 元素，停止时逐个掐掉
 let chainCount = 0;          // 本轮连读了多长，防止误开连读把整本都读掉
 const MAX_CHAIN = 200;
 
@@ -297,7 +296,18 @@ async function fetchChunk(text, s) {
     return await res.blob();
 }
 
-/* ---------------- 播放 ---------------- */
+/* ---------------- 全局共享 + 播放 ---------------- */
+
+// 页面上可能同时存在两份扩展实例（手动复制的 + 从链接安装的），旧版本的浮动条也可能残留。
+// 把「音频集合」「停止钩子」挂到 window 上共享：任意一个停止按钮按下，所有实例一起停。
+const CORE = window.__EL_TTS_CORE__ || (window.__EL_TTS_CORE__ = {
+    audios: new Set(),
+    hooks: [],
+    instances: 0,
+    uiReady: false,
+});
+CORE.instances++;
+console.log('[EL-TTS] 实例已加载，当前实例数 =', CORE.instances);
 
 function revokeAll() {
     for (const u of urlPool) {
@@ -326,7 +336,7 @@ function pauseReading() {
         return;
     }
     paused = true;
-    for (const audio of audioPool) {
+    for (const audio of CORE.audios) {
         try { audio.pause(); } catch (e) { /* ignore */ }
     }
     setPlayingUI(playingMesId, 'paused');
@@ -337,7 +347,7 @@ function resumeReading() {
     if (!paused && (playingMesId === null || playingMesId === undefined)) return;
     paused = false;
     flushResumeWaiters();
-    for (const audio of audioPool) {
+    for (const audio of CORE.audios) {
         const p = audio.play();
         if (p && typeof p.catch === 'function') {
             p.catch(() => { /* ignore */ });
@@ -348,32 +358,67 @@ function resumeReading() {
     }
 }
 
-/** 硬停：把所有正在播/待播的音频全部掐掉，并让旧任务自行退出 */
-function stopSpeaking() {
+/** 本实例的「取消任务」钩子：任何一份实例按下停止，都会让本地循环立刻退出 */
+const stopHook = () => {
     runToken++;
     paused = false;
     flushResumeWaiters();
-
+    // 先停当前这句，再让 playBlob 的等待解挂（否则解挂后 audio 已从集合里摘掉，就掐不到了）
+    if (currentAudio) {
+        try { currentAudio.pause(); } catch (e) { /* ignore */ }
+        currentAudio = null;
+    }
     if (pendingFinish) {
         const finish = pendingFinish;
         pendingFinish = null;
         finish();
     }
+    revokeAll();
+    setPlayingUI(null, 'idle');
+};
+CORE.hooks.push(stopHook);
 
-    for (const audio of audioPool) {
+/**
+ * 硬停。不只看自己这份实例：
+ * 1) 触发所有实例的停止钩子（旧任务立刻退出，不会再请求或播放下一段）
+ * 2) 掐掉所有登记过的音频元素
+ * 3) 兜底扫一遍页面上的 audio/video
+ */
+function stopSpeaking(options) {
+    const opts = options || {};
+    let stopped = 0;
+
+    // 重要顺序：先掐音频，再触发钩子。
+    // 钩子里的 finish() 会把 audio 从集合里摘掉，摘掉之后就再也掐不到它了，
+    // 表现就是「按了停止，声音还在继续」。所以必须先硬停，再取消任务。
+    for (const audio of Array.from(CORE.audios)) {
+        try { if (!audio.paused) stopped++; } catch (e) { /* ignore */ }
         try { audio.pause(); } catch (e) { /* ignore */ }
         try { audio.currentTime = 0; } catch (e) { /* ignore */ }
         try { audio.removeAttribute('src'); audio.load(); } catch (e) { /* ignore */ }
     }
-    audioPool.clear();
 
-    if (currentAudio) {
-        try { currentAudio.pause(); } catch (e) { /* ignore */ }
-        currentAudio = null;
+    for (const hook of CORE.hooks.slice()) {
+        try { hook(); } catch (e) { /* ignore */ }
     }
 
+    CORE.audios.clear();
+
+    try {
+        document.querySelectorAll('audio, video').forEach((el) => {
+            try { if (!el.paused) stopped++; el.pause(); } catch (e) { /* ignore */ }
+        });
+    } catch (e) { /* ignore */ }
+
     revokeAll();
-    setPlayingUI(null, 'idle');
+
+    if (opts.feedback) {
+        if (stopped > 0) {
+            notify('已停止朗读（' + stopped + ' 段音频）', 'success', 1500);
+        } else {
+            notify('本扩展没有检测到正在播放的音频。如果还有声音，那是酒馆自带 TTS 在出声，请去扩展面板把它关掉。', 'warning', 8000);
+        }
+    }
 }
 
 function playBlob(blob) {
@@ -384,7 +429,8 @@ function playBlob(blob) {
 
         const audio = new Audio(url);
         currentAudio = audio;
-        audioPool.add(audio);
+        CORE.audios.add(audio);
+
         audio.volume = clamp(s.volume, 0, 1);
         audio.playbackRate = clamp(s.rate, 0.5, 2);
         audio.preload = 'auto';
@@ -394,7 +440,7 @@ function playBlob(blob) {
             if (finished) return;
             finished = true;
             pendingFinish = null;
-            audioPool.delete(audio);
+            CORE.audios.delete(audio);
             urlPool.delete(url);
             try { URL.revokeObjectURL(url); } catch (e) { /* ignore */ }
             if (currentAudio === audio) currentAudio = null;
@@ -409,7 +455,7 @@ function playBlob(blob) {
         };
 
         (async () => {
-            await waitIfPaused();          // 暂停态下先不播，等“继续”
+            await waitIfPaused();          // 暂停态下先不播，等「继续」
             if (finished) return;
             const p = audio.play();
             if (p && typeof p.catch === 'function') {
@@ -576,6 +622,7 @@ const settingsHtml = `
         <div id="el_check_quota" class="menu_button">查询额度</div>
         <div id="el_pause" class="menu_button">暂停 / 继续</div>
         <div id="el_stop" class="menu_button">停止朗读</div>
+        <div id="el_diag" class="menu_button" title="排查播放异常用">诊断</div>
       </div>
 
       <div class="el-row">
@@ -815,11 +862,31 @@ function bindSettingsEvents() {
     });
 
     $('#el_refresh_voices').on('click', refreshVoices);
+    $('#el_diag').on('click', runDiagnostics);
     $('#el_check_quota').on('click', checkQuota);
-    $('#el_stop').on('click', stopSpeaking);
+    $('#el_stop').on('click', function () { stopSpeaking({ feedback: true }); });
     $('#el_pause').on('click', function () {
         if (paused) resumeReading();
         else pauseReading();
+    });
+}
+
+/** 诊断：看看现在到底有几个实例、几个音频在响 */
+function runDiagnostics() {
+    const domAudios = document.querySelectorAll('audio, video');
+    let playingDom = 0;
+    domAudios.forEach((el) => { try { if (!el.paused) playingDom++; } catch (e) { /* ignore */ } });
+    let playingPool = 0;
+    for (const a of CORE.audios) { try { if (!a.paused) playingPool++; } catch (e) { /* ignore */ } }
+    notify('扩展实例 ' + CORE.instances + ' 个 · 本扩展音频 ' + CORE.audios.size + '（在播 ' + playingPool + '）· 页面 audio ' + domAudios.length + '（在播 ' + playingDom + '）', 'info', 9000);
+    console.log('[EL-TTS] 诊断', {
+        instances: CORE.instances,
+        coreAudios: CORE.audios.size,
+        playingPool,
+        domAudios: domAudios.length,
+        playingDom,
+        playingMesId,
+        paused,
     });
 }
 
@@ -836,13 +903,26 @@ function onMessageReceived(mesId) {
 }
 
 jQuery(async () => {
+    // 同一份扩展被装了两次（手动复制 + 从链接安装）时，只让第一份建界面。
+    // 两份实例共用 window.__EL_TTS_CORE__，所以停止按钮对两份都生效。
+    if (CORE.uiReady) {
+        console.warn('[EL-TTS] 检测到重复安装的扩展实例，已跳过第二份的界面初始化。建议删掉多余的那一份。');
+        return;
+    }
+    CORE.uiReady = true;
+
     const panel = $('#extensions_settings').length ? $('#extensions_settings') : $('#extensions_settings2');
     panel.append(settingsHtml);
     loadSettingsUI();
     bindSettingsEvents();
 
     // 悬浮控制条（暂停/继续 + 停止）
-    if (!document.getElementById('el-tts-floating')) {
+    // 先移除旧版本残留的浮动条，避免旧元素占位导致新按钮的监听器绑不上
+    {
+        const stale = document.getElementById('el-tts-floating');
+        if (stale && stale.parentNode) stale.parentNode.removeChild(stale);
+    }
+    {
         const floating = document.createElement('div');
         floating.id = 'el-tts-floating';
         floating.innerHTML =
@@ -860,7 +940,7 @@ jQuery(async () => {
         $(floating).on('click', '.el-tts-stop', function (e) {
             e.preventDefault();
             e.stopPropagation();
-            stopSpeaking();
+            stopSpeaking({ feedback: true });
         });
     }
 
@@ -887,6 +967,17 @@ jQuery(async () => {
     eventSource.on(event_types.USER_MESSAGE_RENDERED, (mesId) => decorateMessage(mesId));
     eventSource.on(event_types.MESSAGE_RECEIVED, onMessageReceived);
     eventSource.on(event_types.MESSAGE_SWIPED, () => stopSpeaking());
+    // roll 新的一条 / 重新生成 / 删除消息时，旧的一条不该继续念
+    if (event_types.GENERATION_STARTED !== undefined) {
+        eventSource.on(event_types.GENERATION_STARTED, () => stopSpeaking());
+    }
+    if (event_types.MESSAGE_DELETED !== undefined) {
+        eventSource.on(event_types.MESSAGE_DELETED, () => stopSpeaking());
+    }
+    if (event_types.GENERATION_ENDED !== undefined) {
+        // 生成结束后自动朗读（若开启），交给 MESSAGE_RECEIVED 处理，这里只确保旧任务已停
+        eventSource.on(event_types.GENERATION_ENDED, () => { /* noop */ });
+    }
     eventSource.on(event_types.CHAT_CHANGED, () => {
         stopSpeaking();
         setTimeout(decorateAllMessages, 400);
