@@ -1,7 +1,7 @@
 /*
  * ElevenLabs 正文朗读 —— SillyTavern 第三方扩展
- * 功能：把 AI 回复的正文清洗成适合朗读的纯文本，调用 ElevenLabs TTS 接口分段合成并顺序播放。
- * 依赖：SillyTavern 1.10+ ；只需一个 ElevenLabs API Key。
+ * 功能：把 AI 回复的正文清洗成适合朗读的纯文本，调用 ElevenLabs / Fish Audio 的 TTS 接口分段合成并顺序播放。
+ * 依赖：SillyTavern 1.10+ ；一个 ElevenLabs Key 或一个 Fish Audio Key。
  */
 
 import { extension_settings, getContext } from '../../../extensions.js';
@@ -11,13 +11,20 @@ import { saveSettingsDebounced, eventSource, event_types } from '../../../../scr
 import * as StCore from '../../../../script.js';
 
 const MODULE_NAME = 'elevenlabs-tts';
-const EXT_NAME = 'ElevenLabs 朗读';
+const EXT_NAME = '正文朗读';
 
 const defaultSettings = {
+    provider: 'elevenlabs',   // elevenlabs | fish
     apiKey: '',
     baseUrl: 'https://api.elevenlabs.io',
     voiceId: '',
     voiceName: '',
+    // ---- Fish Audio（和 ElevenLabs 的设置分开存，切换服务商不用重新填） ----
+    fishKey: '',
+    fishBase: 'https://api.fish.audio',
+    fishModel: 's3-pro-free',
+    fishVoiceId: '',
+    fishVoiceName: '',
     modelId: 'eleven_multilingual_v2',
     modelCustom: '',
     stability: 0.5,
@@ -50,8 +57,9 @@ function getSettings() {
     if (s.provider === 'breeze' || s.breezeKey || s.breezeBaseUrl || s.breezeVoiceId) {
         s.voiceId = '';
         s.voiceName = '';
+        if (s.provider === 'breeze') s.provider = 'elevenlabs';
     }
-    for (const k of ['provider', 'breezeKey', 'breezeBaseUrl', 'breezeModel', 'breezeVoiceId', 'breezeVoiceName', 'elVoiceId', 'elVoiceName']) {
+    for (const k of ['breezeKey', 'breezeBaseUrl', 'breezeModel', 'breezeVoiceId', 'breezeVoiceName', 'elVoiceId', 'elVoiceName']) {
         if (k in s) delete s[k];
     }
 
@@ -216,6 +224,14 @@ function splitText(text, maxChars) {
 /* ---------------- 接口调用 ---------------- */
 
 const EL_BASE = 'https://api.elevenlabs.io';
+const FISH_BASE = 'https://api.fish.audio';
+
+function activeProvider(s) {
+    return String((s && s.provider) || 'elevenlabs') === 'fish' ? 'fish' : 'elevenlabs';
+}
+function isFish(s) {
+    return activeProvider(s) === 'fish';
+}
 
 /* ---- 请求通道：直连 / 酒馆转发 ----
  * 酒馆（SillyTavern）自带一个同源转发口：把完整目标地址编码后挂在 /proxy/ 后面，
@@ -281,19 +297,25 @@ async function prepareRequest(fullUrl, s, extraHeaders) {
 
 /** Key 指纹：只显示前缀和长度，够判断“填没填、复制对不对”，又不会泄露 Key */
 function keyFingerprint(s) {
-    const raw = String(s.apiKey || '');
+    const fish = isFish(s);
+    const who = fish ? 'Fish Key' : 'API Key';
+    const raw = String((fish ? s.fishKey : s.apiKey) || '');
     const key = raw.trim();
-    if (!key) return 'API Key 是空的（没填，或没保存住）';
+    if (!key) return who + ' 是空的（没填，或没保存住）';
 
     const issues = [];
     if (raw !== key) issues.push('首尾有空格');
     if (/[\u4e00-\u9fa5]/.test(key)) issues.push('含中文');
     if (/["'“”‘’]/.test(key)) issues.push('含引号');
-    if (/^brz_/.test(key)) issues.push('这是 Breeze 的 Key，本版本已移除 Breeze');
-    else if (!/^sk_/.test(key)) issues.push('不是 sk_ 开头');
+    if (fish) {
+        if (/^sk_/.test(key)) issues.push('这是 ElevenLabs 的 Key，Fish 要用 fish.audio 控制台发的 Key');
+    } else {
+        if (/^brz_/.test(key)) issues.push('这是 Breeze 的 Key，本版本已移除 Breeze');
+        else if (!/^sk_/.test(key)) issues.push('不是 sk_ 开头');
+    }
 
     const head = key.slice(0, 8);
-    return 'API Key = ' + head + '…（共 ' + key.length + ' 位' + (issues.length ? '，' + issues.join('、') : '') + '）';
+    return who + ' = ' + head + '…（共 ' + key.length + ' 位' + (issues.length ? '，' + issues.join('、') : '') + '）';
 }
 
 function normalizeBase(baseUrl, fallback) {
@@ -304,20 +326,32 @@ function normalizeBase(baseUrl, fallback) {
 
 /** 当前要用的 Key */
 function activeKey(s) {
-    return String(s.apiKey || '').trim();
+    return String((isFish(s) ? s.fishKey : s.apiKey) || '').trim();
 }
 
 /** 当前要用的 Base URL */
 function activeBase(s) {
-    return normalizeBase(s.baseUrl, EL_BASE);
+    return normalizeBase(isFish(s) ? s.fishBase : s.baseUrl, isFish(s) ? FISH_BASE : EL_BASE);
 }
 
-/** 单段字符上限：ElevenLabs 各模型都能吃几千字符，这里留 3000 余量 */
-function maxCharsFor() {
-    return 3000;
+/** 当前服务商的音色 ID（ElevenLabs 必填；Fish 留空=用默认音色） */
+function activeVoiceId(s) {
+    return String((isFish(s) ? s.fishVoiceId : s.voiceId) || '').trim();
+}
+
+/** 单段字符上限：ElevenLabs 各模型都能吃几千字符；Fish 官方没写死，按 2000 留余量 */
+function maxCharsFor(s) {
+    return isFish(s) ? 2000 : 3000;
 }
 
 function buildHeaders(s) {
+    if (isFish(s)) {
+        // Fish 的模型是放在请求头 model 里的，鉴权用 Bearer
+        return {
+            'Authorization': 'Bearer ' + activeKey(s),
+            'model': String(s.fishModel || 's3-pro-free'),
+        };
+    }
     return {
         'xi-api-key': activeKey(s),
     };
@@ -352,9 +386,15 @@ async function readError(res, s) {
     }
     if (res.status === 401) {
         let code = '';
-        try { const d = JSON.parse(raw || '{}'); code = (d && d.code) || ''; } catch (e) { /* ignore */ }
+        try { const d = JSON.parse(raw || '{}'); code = (d && d.code) || d.message || ''; } catch (e) { /* ignore */ }
         return 'HTTP 401' + (code ? ' ' + code : '') + '：服务端没认这个 Key。本次发送的是「' + keyFingerprint(s || {}) +
             '」。常见原因：① Key 没填或没保存住；② Key 已删除/重置；③ 复制不全、带空格或引号；④ 免费额度用完的账号有时也回 401/402';
+    }
+    if (res.status === 402 && isFish(s || {})) {
+        return 'HTTP 402：Fish 账户余额不够了。去 fish.audio 充值，或把模型切回 s3-pro-free（免费模型不扣费）';
+    }
+    if (res.status === 429 && isFish(s || {})) {
+        return 'HTTP 429：请求太密被 Fish 限流了（s3-pro-free 是公平使用限流）。把「单段字符上限」调大一点、或稍等几秒再点朗读';
     }
 
     if (detail && detail.length > 200) detail = detail.slice(0, 200) + '…';
@@ -368,22 +408,25 @@ function explainNetworkError(s, err) {
 
     const base = activeBase(s);
     const viaProxy = /127\.0\.0\.1|localhost|192\.168\.|^http:\/\/10\.|:\/8787|\/8787/i.test(base);
+    const who = isFish(s) ? 'Fish Audio（api.fish.audio）' : 'ElevenLabs';
 
     if (useTavernProxy(s)) {
         return '连不上 ' + base + '（已经走酒馆转发）。先刷新一下酒馆页面；如果还不行，检查酒馆是否在运行、以及 config.yaml 里 enableCorsProxy 是否为 true';
     }
     if (!viaProxy) {
-        return '连不上 ' + base + '。要么是网络到不了 ElevenLabs（国内直连常被墙），要么是跨域被拦。两个办法：① 把「请求通道」切成"经酒馆转发（/proxy）"（要求酒馆能出网）；② 自己跑 proxy-server.js，把「API 地址」改成 http://127.0.0.1:8787（代理机器要能出网）';
+        return '连不上 ' + base + '。要么是网络到不了 ' + who + '，要么是跨域被拦。两个办法：① 把「请求通道」切成"经酒馆转发（/proxy）"（要求酒馆能出网）；② 自己跑 proxy-server.js，把「API 地址」改成 http://127.0.0.1:8787（代理机器要能出网）';
     }
     return raw + '（检查代理地址、端口，以及 proxy-server.js 是否还在运行）';
 }
 
 function checkReady(s) {
     if (!activeKey(s)) {
-        notify('请先填写 ElevenLabs API Key（elevenlabs.io → 头像 → API Keys，sk_ 开头）', 'error');
+        if (isFish(s)) notify('请先填写 Fish Audio API Key（fish.audio → 控制台 → API Keys）', 'error');
+        else notify('请先填写 ElevenLabs API Key（elevenlabs.io → 头像 → API Keys，sk_ 开头）', 'error');
         return false;
     }
-    if (!String(s.voiceId || '').trim()) {
+    // Fish 不填音色就用账号默认音色，所以只有 ElevenLabs 强制要 Voice ID
+    if (!isFish(s) && !String(s.voiceId || '').trim()) {
         notify('请先选择或填写 Voice ID', 'error');
         return false;
     }
@@ -425,6 +468,8 @@ function buildVoiceSettings(s, model) {
 }
 
 async function fetchChunk(text, s) {
+    if (isFish(s)) return await fetchFishChunk(text, s);
+
     const model = resolveModel(s);
     const voice = encodeURIComponent(String(s.voiceId).trim());
 
@@ -448,6 +493,45 @@ async function fetchChunk(text, s) {
         headers: Object.assign({
             'Content-Type': 'application/json',
             'Accept': 'audio/mpeg',
+        }, req.headers),
+        body: JSON.stringify(body),
+    });
+
+    if (!res.ok) {
+        throw new Error(await readError(res, s));
+    }
+    return await res.blob();
+}
+
+/**
+ * Fish Audio 合成一段：POST {base}/v1/tts
+ * 返回的是音频二进制（默认 mp3），和 ElevenLabs 一模一样，后面的播放逻辑不用改。
+ * 鉴权 Bearer + 请求头 model；model 用 s3-pro-free 就不扣费（公平使用限流、不保证延迟）。
+ */
+async function fetchFishChunk(text, s) {
+    const model = String(s.fishModel || 's3-pro-free');
+    const url = activeBase(s) + '/v1/tts';
+    const req = await prepareRequest(url, s, {
+        'Content-Type': 'application/json',
+        'Accept': 'audio/mpeg',
+    });
+
+    const body = {
+        text: text,
+        format: 'mp3',
+        mp3_bitrate: 128,
+        chunk_length: 200,
+        normalize: true,
+    };
+    const voice = activeVoiceId(s);
+    if (voice) body.reference_id = voice;
+
+    const res = await fetch(req.url, {
+        method: 'POST',
+        headers: Object.assign({
+            'Content-Type': 'application/json',
+            'Accept': 'audio/mpeg',
+            'model': model,
         }, req.headers),
         body: JSON.stringify(body),
     });
@@ -736,7 +820,7 @@ function decorateMessage(mesId) {
 
     const btn = document.createElement('div');
     btn.className = 'mes_button el-tts-btn';
-    btn.title = '用 ElevenLabs 朗读这条消息';
+    btn.title = '朗读这条消息（' + (isFish(getSettings()) ? 'Fish Audio' : 'ElevenLabs') + '）';
     btn.innerHTML = '<i class="fa-solid fa-volume-high"></i>';
     btn.dataset.mesid = String(mesId);
     container.appendChild(btn);
@@ -755,15 +839,23 @@ const settingsHtml = `
 <div id="el-tts-settings" class="el-tts-settings">
   <div class="inline-drawer">
     <div class="inline-drawer-toggle inline-drawer-header">
-      <b>正文朗读（ElevenLabs）</b>
+      <b>正文朗读（ElevenLabs / Fish）</b>
       <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
     <div class="inline-drawer-content">
 
       <div class="el-row">
+        <label for="el_provider">服务商</label>
+        <select id="el_provider" class="text_pole">
+          <option value="elevenlabs">ElevenLabs（音色最全，$0.08/千字符）</option>
+          <option value="fish">Fish Audio（有免费模型 s3-pro-free）</option>
+        </select>
+      </div>
+
+      <div class="el-row">
         <label for="el_channel">请求通道</label>
         <select id="el_channel" class="text_pole">
-          <option value="direct">直连（浏览器直接请求 ElevenLabs）</option>
+          <option value="direct">直连（浏览器直接请求服务商）</option>
           <option value="tavern">经酒馆转发 /proxy（浏览器被拦时用）</option>
         </select>
       </div>
@@ -811,9 +903,19 @@ const settingsHtml = `
         <label for="el_model_custom">自定义模型</label>
         <input id="el_model_custom" class="text_pole" type="text" placeholder="留空则用上面选的；有新模型可填 model_id">
       </div>
+      <div class="el-row" id="el_model_fish_row" style="display:none">
+        <label for="el_fish_model">模型</label>
+        <select id="el_fish_model" class="text_pole">
+          <option value="s3-pro-free">s3-pro-free（同款旗舰，$0，公平使用限流）</option>
+          <option value="s3-pro">s3-pro（付费，$15/百万字节）</option>
+          <option value="s2.1-pro">s2.1-pro（付费，$15/百万字节）</option>
+          <option value="s2-pro">s2-pro（付费，$15/百万字节）</option>
+          <option value="drama-3">drama-3（有声剧，$50/百万字节）</option>
+        </select>
+      </div>
       <small class="el-hint" id="el_provider_hint">v4 / v3 只吃 stability 和 similarity 两个参数，风格 style、Speaker Boost 会被忽略（不会报错）。</small>
 
-      <div class="el-grid">
+      <div class="el-grid" id="el_el_sliders">
         <div class="el-slider">
           <label>稳定度 stability <span id="el_stability_val">0.50</span></label>
           <input id="el_stability" type="range" min="0" max="1" step="0.05">
@@ -826,6 +928,9 @@ const settingsHtml = `
           <label>风格 style <span id="el_style_val">0.00</span></label>
           <input id="el_style" type="range" min="0" max="1" step="0.05">
         </div>
+      </div>
+
+      <div class="el-grid">
         <div class="el-slider">
           <label>播放倍速 <span id="el_rate_val">1.00</span></label>
           <input id="el_rate" type="range" min="0.5" max="2" step="0.05">
@@ -860,7 +965,7 @@ const settingsHtml = `
         <input id="el_strip_actions" type="checkbox">
         <span>跳过 *动作/心理描写*（默认不跳，整段照读）</span>
       </label>
-      <label class="checkbox_label" for="el_speaker_boost">
+      <label class="checkbox_label" id="el_speaker_boost_row" for="el_speaker_boost">
         <input id="el_speaker_boost" type="checkbox">
         <span>Speaker Boost（人声更清晰）</span>
       </label>
@@ -869,7 +974,7 @@ const settingsHtml = `
         每条消息按钮栏的小喇叭：第一下开始读（旁白、动作、台词全读），读的时候图标变成暂停，再点一下暂停，暂停时图标变回播放，点一下接着读。<br>
         右下角浮动条有「暂停 / 停止」两个按钮，读长段落时用它最省事。<br>
         想一口气听下去，勾上「连读」，读完当前这条会自动接着读下一条 AI 回复。<br>
-        <b>连不上怎么办</b>：国内直连 api.elevenlabs.io 经常被墙。两个办法：① 把「请求通道」切成"经酒馆转发 /proxy"（要求你的酒馆服务器能出网）；② 在能出网的电脑/Termux 上跑附带的 proxy-server.js，把「API 地址」填成 http://127.0.0.1:8787。
+        <b>连不上怎么办</b>：国内直连 api.elevenlabs.io 经常被墙，api.fish.audio 也可能被跨域拦。两个办法：① 把「请求通道」切成"经酒馆转发 /proxy"（要求你的酒馆服务器能出网）；② 在能出网的电脑/Termux 上跑附带的 proxy-server.js，把「API 地址」填成 http://127.0.0.1:8787。
       </small>
     </div>
   </div>
@@ -878,9 +983,6 @@ const settingsHtml = `
 function loadSettingsUI() {
     const s = getSettings();
     $('#el_channel').val(useTavernProxy(s) ? 'tavern' : 'direct');
-    $('#el_api_key').val(s.apiKey);
-    $('#el_base_url').val(s.baseUrl || EL_BASE);
-    $('#el_voice_id').val(s.voiceId);
     $('#el_model').val(s.modelId);
     $('#el_model_custom').val(s.modelCustom || '');
     $('#el_read_mode').val(s.readMode === 'dialogue' ? 'dialogue' : 'novel');
@@ -901,14 +1003,6 @@ function loadSettingsUI() {
     $('#el_rate_val').text(clamp(s.rate, 0.5, 2).toFixed(2));
     $('#el_volume_val').text(clamp(s.volume, 0, 1).toFixed(2));
 
-    if (s.voiceId && s.voiceName) {
-        const opt = document.createElement('option');
-        opt.value = s.voiceId;
-        opt.textContent = s.voiceName;
-        $('#el_voice_select').append(opt);
-        $('#el_voice_select').val(s.voiceId);
-    }
-
     updateProviderUI();
 }
 
@@ -918,16 +1012,46 @@ function updateProviderUI() {
 
     if (!String(s.baseUrl || '').trim()) {
         s.baseUrl = EL_BASE;
-        $('#el_base_url').val(EL_BASE);
     }
-    $('#el_provider_hint')
-        .text('v4 / v3 只吃 stability 和 similarity 两个参数，风格 style、Speaker Boost 会被忽略（不会报错）。');
+    if (!String(s.fishBase || '').trim()) {
+        s.fishBase = FISH_BASE;
+    }
+
+    const fish = isFish(s);
+    $('#el_provider').val(fish ? 'fish' : 'elevenlabs');
+    $('#el_api_key_row label').text(fish ? 'Fish Key' : 'API Key');
+    $('#el_api_key')
+        .val(fish ? String(s.fishKey || '') : String(s.apiKey || ''))
+        .attr('placeholder', fish ? 'fish.audio 控制台生成的 API Key' : 'sk_xxxxxxxxxxxxxxxx');
+    $('#el_base_url')
+        .val(activeBase(s))
+        .attr('placeholder', fish ? FISH_BASE : EL_BASE);
+    $('#el_voice_id')
+        .val(activeVoiceId(s))
+        .attr('placeholder', fish ? '留空=用账号默认音色，或填音色 ID' : '例如 21m00Tcm4TlvDq8ikWAM');
+
+    // 音色下拉只放当前服务商记住的那一个，避免把 EL 的 voice_id 发给 Fish
+    const sel = $('#el_voice_select');
+    sel.empty();
+    const vid = activeVoiceId(s);
+    const vname = fish ? s.fishVoiceName : s.voiceName;
+    if (vid) sel.append(new Option(vname || vid, vid));
+    else sel.append(new Option(fish ? '（留空则用默认音色，点按钮可拉列表）' : '（先填 API Key，再点“获取音色列表”）', ''));
+    sel.val(vid || '');
+
+    $('#el_model_row, #el_model_custom_row, #el_el_sliders, #el_speaker_boost_row').toggle(!fish);
+    $('#el_model_fish_row').toggle(fish);
+    $('#el_fish_model').val(String(s.fishModel || 's3-pro-free'));
+
+    $('#el_provider_hint').text(fish
+        ? 'Fish：s3-pro-free 和 s3-pro 是同一个模型，免费版按公平使用限流、不保证延迟，仅供测试；商用请切 s3-pro。'
+        : 'v4 / v3 只吃 stability 和 similarity 两个参数，风格 style、Speaker Boost 会被忽略（不会报错）。');
 }
 
 /** 自检：酒馆的 /proxy/ 转发口到底能不能用（挑一个不需要 Key 也会回话的地址探一下） */
 async function probeTavernProxy() {
     const s = getSettings();
-    const target = activeBase(s) + '/v1/models';
+    const target = activeBase(s) + (isFish(s) ? '/v1/model?page_size=1' : '/v1/models');
     try {
         const res = await fetch(tavernUrl(target), { headers: Object.assign(tavernHeaders(), buildHeaders(s)) });
         const text = await res.text().catch(() => '');
@@ -988,17 +1112,31 @@ async function testKeyAuth() {
     const s = getSettings();
     const key = activeKey(s);
     const base = activeBase(s);
-    const lines = [
-        'ElevenLabs',
-        '地址 ' + base + (useTavernProxy(s) ? '（经酒馆转发）' : '（直连）'),
-        keyFingerprint(s),
-    ];
+    const channelTip = useTavernProxy(s) ? '（经酒馆转发）' : '（直连）';
 
     if (!key) {
-        notify(lines.join(' · ') + ' → 先把 Key 填上', 'error', 12000);
+        notify((isFish(s) ? 'Fish Key' : 'ElevenLabs Key') + ' 还没填 → 先填上再自检', 'error', 10000);
         return;
     }
 
+    // Fish：只有 Bearer 一种鉴权，问一下音色列表就知道 Key 行不行
+    if (isFish(s)) {
+        try {
+            const r = await probeWithHeaders(base + '/v1/model?page_size=1', s, { 'Authorization': 'Bearer ' + key });
+            const ok = r.status === 200;
+            notify('Fish 自检：' + (ok ? 'Bearer → 200，Key 可用' : 'Bearer → ' + r.status + (r.code ? ' ' + r.code : '') + (r.extra ? '（' + r.extra + '）' : '')) +
+                '。' + keyFingerprint(s) + '，地址 ' + base + channelTip, ok ? 'success' : 'warning', 16000);
+        } catch (err) {
+            notify('Fish 自检失败：' + explainNetworkError(s, err), 'error', 12000);
+        }
+        return;
+    }
+
+    const lines = [
+        'ElevenLabs',
+        '地址 ' + base + channelTip,
+        keyFingerprint(s),
+    ];
     const voicesUrl = base + '/v1/voices';
     const meUrl = base + '/v1/user/subscription';
 
@@ -1032,31 +1170,46 @@ async function testKeyAuth() {
 
 async function refreshVoices() {
     const s = getSettings();
+    const fish = isFish(s);
     if (!activeKey(s)) {
-        notify('请先填写 ElevenLabs API Key（sk_ 开头）', 'error');
+        notify(fish ? '请先填写 Fish Audio API Key（fish.audio → 控制台 → API Keys）' : '请先填写 ElevenLabs API Key（sk_ 开头）', 'error');
         return;
     }
     const btn = $('#el_refresh_voices');
     btn.text('获取中…');
     try {
-        const url = activeBase(s) + '/v1/voices';
+        const url = activeBase(s) + (fish ? '/v1/model?page_size=100' : '/v1/voices');
         const req = await prepareRequest(url, s, { 'Accept': 'application/json' });
         const res = await fetch(req.url, { headers: req.headers });
         if (!res.ok) throw new Error(await readError(res, s));
         const data = await res.json();
-        let voices = (data && data.voices) || [];
 
         const sel = $('#el_voice_select');
         sel.empty();
-        sel.append(new Option('（选择音色）', ''));
-        for (const v of voices) {
-            const labels = v.labels || {};
-            const extra = [labels.accent, labels.gender, v.category].filter(Boolean).join(' · ');
-            sel.append(new Option((v.name || v.voice_id) + (extra ? '（' + extra + '）' : ''), v.voice_id));
-        }
-        if (s.voiceId) sel.val(s.voiceId);
+        sel.append(new Option(fish ? '（留空 = 用账号默认音色）' : '（选择音色）', ''));
 
-        notify('已获取 ' + voices.length + ' 个音色', 'success');
+        let count = 0;
+        if (fish) {
+            const voices = (data && (data.items || data.models)) || [];
+            for (const v of voices) {
+                const id = v._id || v.id;
+                if (!id) continue;
+                const langs = Array.isArray(v.languages) && v.languages.length ? '（' + v.languages.slice(0, 3).join('/') + '）' : '';
+                sel.append(new Option((v.title || v.name || id) + langs, id));
+                count++;
+            }
+        } else {
+            const voices = (data && data.voices) || [];
+            for (const v of voices) {
+                const labels = v.labels || {};
+                const extra = [labels.accent, labels.gender, v.category].filter(Boolean).join(' · ');
+                sel.append(new Option((v.name || v.voice_id) + (extra ? '（' + extra + '）' : ''), v.voice_id));
+                count++;
+            }
+        }
+        if (activeVoiceId(s)) sel.val(activeVoiceId(s));
+
+        notify('已获取 ' + count + ' 个音色', 'success');
     } catch (err) {
         notify('获取音色失败：' + explainNetworkError(s, err), 'error', 9000);
     } finally {
@@ -1068,6 +1221,11 @@ async function checkQuota() {
     const s = getSettings();
     if (!activeKey(s)) {
         notify('请先填写 API Key', 'error');
+        return;
+    }
+
+    if (isFish(s)) {
+        notify('Fish 按量计费（$15 / 百万 UTF-8 字节，s3-pro-free 不扣费），余额和用量在 fish.audio 控制台看；这个扩展不查它的账单', 'info', 9000);
         return;
     }
 
@@ -1091,6 +1249,16 @@ async function checkQuota() {
 function bindSettingsEvents() {
     const s = getSettings();
 
+    $('#el_provider').on('change', function () {
+        const v = String($(this).val() || 'elevenlabs') === 'fish' ? 'fish' : 'elevenlabs';
+        s.provider = v;
+        saveSettingsDebounced();
+        updateProviderUI();
+        notify(v === 'fish'
+            ? '已切到 Fish Audio：模型默认 s3-pro-free（不扣费）'
+            : '已切回 ElevenLabs', 'info', 6000);
+    });
+
     $('#el_channel').on('change', function () {
         const v = String($(this).val() || 'direct');
         s.proxyMode = v === 'tavern' ? 'tavern' : 'direct';
@@ -1099,33 +1267,50 @@ function bindSettingsEvents() {
             notify('已切到「经酒馆转发」：请求由酒馆服务端发出。正在自检通道…', 'info', 6000);
             probeTavernProxy();
         } else {
-            notify('已切回直连：浏览器直接请求 ElevenLabs', 'info', 7000);
+            notify('已切回直连：浏览器直接请求 ' + (isFish(s) ? 'api.fish.audio' : 'api.elevenlabs.io'), 'info', 7000);
         }
     });
 
     $('#el_api_key').on('input', function () {
-        s.apiKey = String($(this).val() || '').trim();
+        const val = String($(this).val() || '').trim();
+        if (isFish(s)) s.fishKey = val;
+        else s.apiKey = val;
         saveSettingsDebounced();
     });
     $('#el_base_url').on('input', function () {
-        s.baseUrl = String($(this).val() || '').trim() || 'https://api.elevenlabs.io';
+        const val = String($(this).val() || '').trim();
+        if (isFish(s)) s.fishBase = val || FISH_BASE;
+        else s.baseUrl = val || EL_BASE;
         saveSettingsDebounced();
     });
     $('#el_voice_id').on('input', function () {
-        s.voiceId = String($(this).val() || '').trim();
+        const val = String($(this).val() || '').trim();
+        if (isFish(s)) s.fishVoiceId = val;
+        else s.voiceId = val;
         saveSettingsDebounced();
     });
     $('#el_voice_select').on('change', function () {
         const id = String($(this).val() || '');
-        if (!id) return;
-        s.voiceId = id;
-        s.voiceName = $(this).find('option:selected').text();
+        const name = $(this).find('option:selected').text();
+        if (isFish(s)) {
+            s.fishVoiceId = id;
+            s.fishVoiceName = id ? name : '';
+        } else {
+            if (!id) return;
+            s.voiceId = id;
+            s.voiceName = name;
+        }
         $('#el_voice_id').val(id);
         saveSettingsDebounced();
     });
     $('#el_model').on('change', function () {
         s.modelId = String($(this).val() || 'eleven_multilingual_v2');
         saveSettingsDebounced();
+    });
+    $('#el_fish_model').on('change', function () {
+        s.fishModel = String($(this).val() || 's3-pro-free');
+        saveSettingsDebounced();
+        notify(s.fishModel === 's3-pro-free' ? 'Fish 免费模型：不扣费，限流排队' : 'Fish 付费模型：' + s.fishModel + '（$15/百万 UTF-8 字节）', 'info', 6000);
     });
     $('#el_model_custom').on('input', function () {
         s.modelCustom = String($(this).val() || '').trim();
@@ -1217,7 +1402,8 @@ function onMessageReceived(mesId) {
     if (typeof mesId !== 'number') return;
     const msg = (getContext().chat || [])[mesId];
     if (!msg || msg.is_user || msg.is_system) return;
-    if (!String(s.apiKey || '').trim() || !String(s.voiceId || '').trim()) return;
+    if (!activeKey(s)) return;
+    if (!isFish(s) && !String(s.voiceId || '').trim()) return;
     setTimeout(() => startReading(mesId), 250);
 }
 
