@@ -273,8 +273,37 @@ async function prepareRequest(fullUrl, s, extraHeaders) {
     const headers = Object.assign({}, extraHeaders || {}, buildHeaders(s));
     if (!useTavernProxy(s)) return { url: fullUrl, headers };
     const merged = Object.assign(tavernHeaders(), headers);
+
+    // 酒馆开了 HTTP Basic 登录（云酒馆常见）时，getRequestHeaders() 会带上
+    // Authorization: Basic xxx。这个头转发到上游会被服务商当成鉴权凭证
+    // （Breeze 优先读 Authorization），结果就是明明 Key 填对了也回 401。
+    // 我们统一用 xi-api-key，所以把 Basic 那条删掉；用户自己填的 Bearer 不动。
+    for (const k of Object.keys(merged)) {
+        if (k.toLowerCase() === 'authorization' && /^basic\s/i.test(String(merged[k]))) {
+            delete merged[k];
+        }
+    }
+
     await ensureTavernHeaders(merged);
     return { url: tavernUrl(fullUrl), headers: merged };
+}
+
+/** Key 指纹：只显示前缀和长度，够判断“填没填、填的是哪家的”，又不会泄露 Key */
+function keyFingerprint(s) {
+    const raw = isBreeze(s) ? String(s.breezeKey || '') : String(s.apiKey || '');
+    const key = raw.trim();
+    const field = isBreeze(s) ? 'Breeze Key' : 'API Key';
+    if (!key) return field + ' 是空的（没填，或被填到了另一个框里）';
+
+    const issues = [];
+    if (raw !== key) issues.push('首尾有空格');
+    if (/[\u4e00-\u9fa5]/.test(key)) issues.push('含中文');
+    if (/["'“”‘’]/.test(key)) issues.push('含引号');
+    if (isBreeze(s) && !/^brz_/.test(key)) issues.push('不是 brz_ 开头');
+    if (!isBreeze(s) && /^brz_/.test(key)) issues.push('这是 Breeze 的 Key，填错框了');
+
+    const head = key.slice(0, 8);
+    return field + ' = ' + head + '…（共 ' + key.length + ' 位' + (issues.length ? '，' + issues.join('、') : '') + '）';
 }
 
 function normalizeBase(baseUrl, fallback) {
@@ -334,7 +363,13 @@ async function readError(res, s) {
         return '这个酒馆没有 /proxy/ 转发口（旧版本或 TauriTavern 之类）。要么把「请求通道」切回"直连"，要么自己跑 proxy-server.js 再把节点选成"自定义 / 自建代理地址"';
     }
     if (res.status === 400 && /^unauthori[sz]ed$/i.test(res.statusText || '') && useTavernProxy(s || {})) {
-        return 'HTTP 401：API Key 不对、或这个音色没有权限（经酒馆转发时，401 会被显示成 400 Unauthorized）';
+        return 'HTTP 401：API Key 不对、或这个音色没有权限（经酒馆转发时，401 会被显示成 400 Unauthorized）。本次发送的是「' + keyFingerprint(s || {}) + '」';
+    }
+    if (res.status === 401) {
+        let code = '';
+        try { const d = JSON.parse(raw || '{}'); code = (d && d.code) || ''; } catch (e) { /* ignore */ }
+        return 'HTTP 401' + (code ? ' ' + code : '') + '：服务端没认这个 Key。本次发送的是「' + keyFingerprint(s || {}) +
+            '」。常见原因：① Key 没填，或填到了另一家服务商的框里；② Key 是在另一站点申请的（国内站 api.breezeblue.cn 与 国际站 api.breeze.blue 是两套账号，Key 不通用）；③ Key 已被删除/重置；④ 复制不全或带空格';
     }
 
     if (detail && detail.length > 200) detail = detail.slice(0, 200) + '…';
@@ -819,6 +854,7 @@ const settingsHtml = `
       <div class="el-btns">
         <div id="el_refresh_voices" class="menu_button">获取音色列表</div>
         <div id="el_check_quota" class="menu_button">查询额度</div>
+        <div id="el_test_key" class="menu_button" title="查清 401 到底卡在哪：Key 有没有带上、哪种鉴权头被接受">自检 Key</div>
         <div id="el_pause" class="menu_button">暂停 / 继续</div>
         <div id="el_stop" class="menu_button">停止朗读</div>
         <div id="el_diag" class="menu_button" title="排查播放异常用">诊断</div>
@@ -1013,6 +1049,85 @@ async function probeTavernProxy() {
         notify('酒馆转发测试失败：' + (err && err.message ? err.message : err) + '（刷新页面再试）', 'error', 9000);
         return false;
     }
+}
+
+/** 按给定头发一次请求（通道规则与正式请求一致），返回 {status, code, body} */
+async function probeWithHeaders(targetUrl, s, hdrs) {
+    const withAccept = Object.assign({ 'Accept': 'application/json' }, hdrs);
+    let res;
+    if (!useTavernProxy(s)) {
+        res = await fetch(targetUrl, { headers: withAccept });
+    } else {
+        const merged = Object.assign(tavernHeaders(), withAccept);
+        for (const k of Object.keys(merged)) {
+            if (k.toLowerCase() === 'authorization' && /^basic\s/i.test(String(merged[k]))) delete merged[k];
+        }
+        await ensureTavernHeaders(merged);
+        res = await fetch(tavernUrl(targetUrl), { headers: merged });
+    }
+    const body = await res.text().catch(() => '');
+    let code = '';
+    let extra = '';
+    try {
+        const d = JSON.parse(body);
+        code = d.code || '';
+        if (d.api_key && d.api_key.credit_remaining !== undefined) {
+            extra = '额度 ' + d.api_key.credit_remaining + ' credits';
+        } else if (d.detail && typeof d.detail === 'string' && d.detail.length < 60) {
+            extra = d.detail;
+        }
+    } catch (e) {
+        if (/<title/i.test(body)) extra = '返回的是网页（可能是酒馆登录页）';
+        else extra = body.slice(0, 60);
+    }
+    return { status: res.status, code, extra };
+}
+
+/** 自检 Key：分别用两种鉴权头问同一个接口，把结果摊开给人看 */
+async function testKeyAuth() {
+    const s = getSettings();
+    const key = activeKey(s);
+    const base = activeBase(s);
+    const lines = [
+        '服务商 ' + (isBreeze(s) ? 'Breeze Blue' : 'ElevenLabs'),
+        '地址 ' + base + (useTavernProxy(s) ? '（经酒馆转发）' : '（直连）'),
+        keyFingerprint(s),
+    ];
+
+    if (!key) {
+        notify(lines.join(' · ') + ' → 先把 Key 填上', 'error', 12000);
+        return;
+    }
+
+    const voicesUrl = base + (isBreeze(s) ? '/v1/voices?page_size=1' : '/v1/voices');
+    const meUrl = base + (isBreeze(s) ? '/v1/api-keys/current' : '/v1/user/subscription');
+
+    const forms = [
+        ['xi-api-key', { 'xi-api-key': key }],
+        ['Bearer', { 'Authorization': 'Bearer ' + key }],
+    ];
+
+    const rows = [];
+    for (const [name, h] of forms) {
+        try {
+            const r = await probeWithHeaders(voicesUrl, s, h);
+            rows.push(name + ' → ' + r.status + (r.code ? ' ' + r.code : '') + (r.extra ? '（' + r.extra + '）' : ''));
+        } catch (err) {
+            rows.push(name + ' → 网络错误：' + (err && err.message ? err.message : err));
+        }
+    }
+
+    // 再用 xi-api-key 问一次账号信息，能看出这个 Key 属于哪一侧、还有多少额度
+    try {
+        const r = await probeWithHeaders(meUrl, s, { 'xi-api-key': key });
+        rows.push('账号信息 → ' + r.status + (r.code ? ' ' + r.code : '') + (r.extra ? '（' + r.extra + '）' : ''));
+    } catch (err) {
+        rows.push('账号信息 → 网络错误：' + (err && err.message ? err.message : err));
+    }
+
+    const text = lines.join('\n') + '\n\n' + rows.join('\n');
+    notify('自检结果：' + rows.join(' ｜ '), /→ 200/.test(rows.join(' ')) ? 'success' : 'warning', 18000);
+    console.log('[EL-TTS] Key 自检\n' + text);
 }
 
 async function refreshVoices() {
@@ -1247,6 +1362,7 @@ function bindSettingsEvents() {
     });
 
     $('#el_refresh_voices').on('click', refreshVoices);
+    $('#el_test_key').on('click', testKeyAuth);
     $('#el_diag').on('click', runDiagnostics);
     $('#el_check_quota').on('click', checkQuota);
     $('#el_stop').on('click', function () { stopSpeaking({ feedback: true }); });
@@ -1275,6 +1391,7 @@ function runDiagnostics() {
     });
     // 顺手测一下当前通道通不通（不耗额度，只看能不能拿到上游回话）
     const s = getSettings();
+    notify('Key：' + keyFingerprint(s), 'info', 8000);
     if (useTavernProxy(s)) {
         probeTavernProxy();
     } else {

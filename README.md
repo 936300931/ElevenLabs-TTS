@@ -152,6 +152,7 @@ Breeze 的 `voice_settings` 是另一套字段（`guidance_scale` / `use_speaker
 
 ### 更新日志
 
+- **v1.7.1**：新增「**自检 Key**」按钮，把 401 拆开看——打印当前 Key 的指纹（哪个框、前缀、长度、是否带空格/引号/中文、是否 `brz_` 开头），并用 `xi-api-key` 与 `Authorization: Bearer` 两种头各探一次，外加账号信息接口；401 报错里直接带指纹和四种常见原因；转发时剔除酒馆 Basic 登录带来的 `Authorization: Basic …`（它会顶掉 Key，导致明明填对也 401）。
 - **v1.7.0**：新增 **请求通道**（直连 / 经酒馆转发 `/proxy`）。国际站的 `api.breeze.blue`、`api.breezeblue.ai` 现在可以直接用——请求整段编码后交给酒馆自带的 `/proxy/` 转发口（源码 `src/middleware/corsProxy.js`），并由酒馆的 Node 服务端访问上游，浏览器这边不算跨域，**不用再装任何代理程序**；转发时自动带 `X-CSRF-Token`（取自酒馆 `getRequestHeaders()`，转发时会被酒馆剔除），并把酒馆改写的 `400 Unauthorized` 还原成 401 提示；选到国际节点会自动切通道，诊断按钮会顺手探测通道是否可用。前提是酒馆 `enableCorsProxy: true`（新版本默认关闭，README 里有开法）。
 - **v1.6.0**：Breeze 地址改成「节点」下拉（国内 `api.breezeblue.cn` / 国际 `api.breeze.blue` / 备用 `api.breezeblue.ai` / 自定义代理），选到没开放跨域的节点会当场提示；连不上时把 `Failed to fetch` 翻译成具体处理办法；`proxy-server.js` 新增 `/breeze-global/*` 路由转发国际站。
 - **v1.5.0**：新增 **Breeze Blue（breezeblue.cn）** 服务商。接口路径与 ElevenLabs 一致（`POST /v1/text-to-speech/{voice_id}`，`xi-api-key` 鉴权），但请求体换成 Breeze 的 `voice_settings`（只发 `use_speaker_boost`）、不发 `language_code` 以避免服务端二次切段；单段字符上限自动收到 900；音色列表按中文过滤；额度查询读 `GET /v1/api-keys/current` 的 `credit_remaining`。两家 Key 与音色分开保存，切换服务商不会互相覆盖。
@@ -183,7 +184,7 @@ node proxy-server.js
 
 | 现象 | 处理 |
 | --- | --- |
-| 401 / invalid_api_key | Key 错或带空格 |
+| 401 / `AUTH_REQUIRED` | 先点「**自检 Key**」：它会打印当前 Key 的指纹（前缀+长度）和两种鉴权头的返回码。详见下一小节《401 到底卡在哪》 |
 | 402 / quota_exceeded | 免费字符用完了 |
 | 422 voice_id | Voice ID 不对，重新选 |
 | 没声音也没报错 | 安卓自动播放限制，先手点一次喇叭；检查媒体音量 |
@@ -193,6 +194,33 @@ node proxy-server.js
 | 更新后行为没变 | 浏览器还在跑旧 JS：`Ctrl+Shift+R` 硬刷新，或重启酒馆 |
 | `CORS proxy is disabled` | 酒馆的转发口没开：`config.yaml` 里 `enableCorsProxy: true`，或启动加 `--corsProxy` |
 | 转发报 400 Unauthorized | 其实是上游的 401（酒馆为避免触发登录框，把 401 改写成 400）：Key 不对或音色没权限 |
+
+### 401 到底卡在哪（Breeze 的报错很不具体）
+
+Breeze 对「没带 Key」和「Key 无效」返回的是同一个东西：
+
+```
+HTTP 401  {"code":"AUTH_REQUIRED","detail":"Authentication required.","ok":false}
+```
+
+所以光看 401 分不出是哪种情况。点面板里的「**自检 Key**」，它会做三件事：
+
+1. 打印当前生效 Key 的**指纹**：哪个框、前 8 位、总长度，以及是否首尾带空格、含中文/引号、该 `brz_` 开头却不是；
+2. 用 `xi-api-key` 和 `Authorization: Bearer` 两种头各问一次 `/v1/voices`，把状态码和 `code` 摊出来；
+3. 再问一次账号信息接口（`/v1/api-keys/current`），能返回 200 就说明 Key 有效、并顺带显示额度。
+
+对号入座：
+
+| 自检里看到 | 说明 |
+| --- | --- |
+| `Breeze Key 是空的` | Key 没填进「Breeze Key」框（可能填到了 ElevenLabs 的 API Key 框） |
+| `不是 brz_ 开头` / `含引号` / `首尾有空格` | 复制出了问题，重新从控制台复制一次纯文本 |
+| 两种头都 `401 AUTH_REQUIRED`，但指纹正常 | Key 本身不被这个站认：**国内站 `api.breezeblue.cn` 与国际站 `api.breeze.blue` 是两套账号体系，Key 不能混用**。去你申请 Key 的那个站，确认 Key 还在、没被删/重置 |
+| `xi-api-key` 401、`Bearer` 200 | 该站要求 Bearer，反馈一下，扩展里改一行就能适配 |
+| 两种头都 `200` | Key 没问题，401 来自别的环节（比如音色 ID 不属于该 Key 的权限） |
+| 返回的是网页/HTML 或 `CORS proxy is disabled` | 问题在通道，不在 Key：见上一节 |
+
+另外注意：酒馆开了 HTTP Basic 登录（云酒馆常见）时，转发请求原本会带上 `Authorization: Basic ...`，上游会把它当鉴权凭证，导致 Key 明明正确也回 401。v1.7.1 已把这种 Basic 头在转发前剔除，只保留 `xi-api-key`。
 
 ## 七、说明
 
